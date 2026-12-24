@@ -24,7 +24,7 @@ import csv
 import hashlib
 import pathlib
 import urllib.request
-from typing import Dict, List, NamedTuple, Optional, Sequence, Union
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import librosa
 import numpy as np
@@ -57,7 +57,18 @@ MATCH_HOP = 128
 MATCH_BINS_PER_OCTAVE = 48
 MAX_GLIDE_BINS = 40
 
-MIDI_VELOCITY = 100
+# A separated stem can reveal repeats that other instruments hide in the full mix. It is only trusted if it contains
+# nearly all of the repeats already found there. Its matches should be clean, so they must also be closer.
+STEM_MIN_EVENTS = 5
+STEM_MIN_SHARE = 0.8
+STEM_MIN_SIMILARITY = 0.75
+
+MIDI_VELOCITY = 110
+MIDI_BEND_RANGE_SEMITONES = 12
+MIDI_BEND_STEP_S = 0.01
+MIDI_BEND_MAX = 8191
+MIDI_EXPRESSION = 11
+MIDI_FADE_S = 0.04
 
 
 class SoundClass(NamedTuple):
@@ -70,7 +81,10 @@ class SoundClass(NamedTuple):
         find_repeats: Whether to look for repeats of the clearest detection. This suits sounds that are usually
             samples, and finds quick stabs that are too short for the tagging model.
         midi_program: General MIDI program for the sound's track.
-        midi_pitch: Note that marks each event. It is a marker, not a pitch estimate.
+        midi_pitches: Notes played together for each event. They imitate the sound and are not estimated from the audio.
+        midi_slide_semitones: How far above those notes the sound starts.
+        midi_slide_decay_s: Time constant of the slide down to them.
+        midi_max_note_s: Longest note to write, which keeps the sound punchy. Events keep their real length.
     """
 
     class_index: int
@@ -78,14 +92,26 @@ class SoundClass(NamedTuple):
     max_gap_s: float
     find_repeats: bool
     midi_program: int
-    midi_pitch: int
+    midi_pitches: Tuple[int, ...]
+    midi_slide_semitones: float
+    midi_slide_decay_s: float
+    midi_max_note_s: float
 
 
 # To support another sound, add its AudioSet class index and a threshold measured on real recordings.
 # The airhorn threshold is provisional: it has not been measured yet.
 SOUND_CLASSES: Dict[str, SoundClass] = {
     "airhorn": SoundClass(
-        class_index=312, threshold=0.3, max_gap_s=0.48, find_repeats=True, midi_program=62, midi_pitch=69
+        class_index=312,
+        threshold=0.3,
+        max_gap_s=0.48,
+        find_repeats=True,
+        # General MIDI has no airhorn. Synth Brass 1 in octaves, with the fast slide measured from a real one, is close.
+        midi_program=62,
+        midi_pitches=(62, 74),
+        midi_slide_semitones=7.5,
+        midi_slide_decay_s=0.09,
+        midi_max_note_s=0.5,
     ),
 }
 
@@ -191,7 +217,10 @@ def detect_sound_events(
 
 
 def add_repeats(
-    audio: npt.NDArray[np.float32], sample_rate: int, sound_events: Sequence[SoundEvent]
+    audio: npt.NDArray[np.float32],
+    sample_rate: int,
+    sound_events: Sequence[SoundEvent],
+    min_similarity: float = REPEAT_MIN_SIMILARITY,
 ) -> List[SoundEvent]:
     """Use the most confident event as an example, correct its start time, and add every repeat of it.
 
@@ -199,6 +228,7 @@ def add_repeats(
         audio: Mono audio waveform.
         sample_rate: Sample rate of audio.
         sound_events: Detections of one kind of sound.
+        min_similarity: How closely a repeat must match the example, up to 1.
 
     Returns:
         Events in time order. They are returned unchanged if none is confident enough to use as an example.
@@ -232,7 +262,7 @@ def add_repeats(
 
     similarity = _similarity(spectrogram, attack)
     peaks, _ = scipy.signal.find_peaks(
-        similarity, height=REPEAT_MIN_SIMILARITY, distance=max(1, int(REPEAT_MIN_SPACING_S * frame_rate))
+        similarity, height=min_similarity, distance=max(1, int(REPEAT_MIN_SPACING_S * frame_rate))
     )
     peaks = peaks[np.abs(peaks - example_frame) >= attack.shape[1]]
     starts = np.sort(np.append(peaks, example_frame))
@@ -255,6 +285,39 @@ def add_repeats(
         and not any(r.start_time_s < event.end_time_s and event.start_time_s < r.end_time_s for r in repeats)
     ]
     return sorted(repeats + others)
+
+
+def add_repeats_from_stem(
+    stem_audio: npt.NDArray[np.float32], sample_rate: int, sound_events: Sequence[SoundEvent]
+) -> List[SoundEvent]:
+    """Add repeats that other instruments hide in the full mix but a separated stem reveals.
+
+    Args:
+        stem_audio: Mono waveform of the stem that may contain the sound.
+        sample_rate: Sample rate of stem_audio.
+        sound_events: Events of one kind of sound, found in the full mix.
+
+    Returns:
+        Events in time order. They are returned unchanged if the stem does not clearly contain the sound.
+    """
+    if len(sound_events) < STEM_MIN_EVENTS:
+        return list(sound_events)
+    example = max(sound_events, key=lambda event: event.confidence)
+    in_stem = add_repeats(stem_audio, sample_rate, [example], STEM_MIN_SIMILARITY)
+
+    mix_starts = np.array([event.start_time_s for event in sound_events])
+    stem_starts = np.array([event.start_time_s for event in in_stem])
+    apart = np.abs(mix_starts[:, np.newaxis] - stem_starts[np.newaxis, :])
+    if np.mean(apart.min(axis=1) < REPEAT_MIN_SPACING_S) < STEM_MIN_SHARE:
+        return list(sound_events)
+
+    hidden = [event for event, gap in zip(in_stem, apart.min(axis=0)) if gap >= REPEAT_MIN_SPACING_S]
+    events = sorted([*sound_events, *hidden])
+    # An event found in the mix may have been running on through one that was hidden.
+    return [
+        event._replace(end_time_s=min(event.end_time_s, following.start_time_s))
+        for event, following in zip(events, events[1:])
+    ] + events[-1:]
 
 
 def _example_start(spectrogram: npt.NDArray[np.float32], example: SoundEvent, frame_rate: float) -> Optional[int]:
@@ -362,7 +425,7 @@ def scores_to_events(
 
 
 def sound_events_to_instrument(sound_events: Sequence[SoundEvent], label: str) -> pretty_midi.Instrument:
-    """Write one kind of sound to a named MIDI track, with one note per event.
+    """Write one kind of sound to a named MIDI track, as short hits that slide down in pitch.
 
     Args:
         sound_events: Events to write. Events with other labels are ignored.
@@ -370,13 +433,39 @@ def sound_events_to_instrument(sound_events: Sequence[SoundEvent], label: str) -
     """
     sound_class = SOUND_CLASSES[label]
     instrument = pretty_midi.Instrument(program=sound_class.midi_program, name=label.capitalize())
-    instrument.notes.extend(
-        pretty_midi.Note(
-            velocity=MIDI_VELOCITY, pitch=sound_class.midi_pitch, start=event.start_time_s, end=event.end_time_s
-        )
-        for event in sound_events
-        if event.label == label
+    # Widen the pitch wheel's range. Messages at the same tick are sorted by number when the file is written, which
+    # would put the range (6) before the messages that select it (100 and 101), so each step has its own time.
+    instrument.control_changes.extend(
+        pretty_midi.ControlChange(number, value, time)
+        for number, value, time in [
+            (101, 0, 0.0),
+            (100, 0, 0.0),
+            (6, MIDI_BEND_RANGE_SEMITONES, 0.01),
+            (38, 0, 0.01),
+            (101, 127, 0.02),
+            (100, 127, 0.02),
+        ]
     )
+    for event in sound_events:
+        if event.label != label:
+            continue
+        length = min(event.end_time_s - event.start_time_s, sound_class.midi_max_note_s)
+        for pitch in sound_class.midi_pitches:
+            instrument.notes.append(
+                pretty_midi.Note(MIDI_VELOCITY, pitch, event.start_time_s, event.start_time_s + length)
+            )
+        for offset in np.arange(0, length, MIDI_BEND_STEP_S):
+            semitones = sound_class.midi_slide_semitones * np.exp(-offset / sound_class.midi_slide_decay_s)
+            bend = int(round(MIDI_BEND_MAX * semitones / MIDI_BEND_RANGE_SEMITONES))
+            instrument.pitch_bends.append(pretty_midi.PitchBend(bend, event.start_time_s + float(offset)))
+        # Instruments ring on after a note ends, which blurs quick hits together, so each one is faded to silence.
+        fade = min(MIDI_FADE_S, length / 2)
+        for step in np.linspace(0, 1, 5):
+            time = event.start_time_s + length - fade * (1 - float(step))
+            instrument.control_changes.append(
+                pretty_midi.ControlChange(MIDI_EXPRESSION, int(round(127 * (1 - step))), time)
+            )
+        instrument.control_changes.append(pretty_midi.ControlChange(MIDI_EXPRESSION, 127, event.start_time_s))
     return instrument
 
 

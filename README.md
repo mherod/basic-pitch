@@ -108,7 +108,7 @@ basic-pitch --model-serialization onnx --auto-tempo --rms-gate-db -30 \
 
 ### Detecting Particular Sounds (Fork, Experimental)
 
-Basic Pitch finds notes but cannot tell what made them, so an airhorn is normally written as false notes on the vocal or "other" track. `--detect-sound airhorn` finds airhorns and gives them their own `Airhorn` track:
+Basic Pitch finds notes but cannot tell what made them, so an airhorn is normally written as false notes on the vocal or "other" track. `--detect-sound airhorn` finds airhorns, gives them their own `Airhorn` track, and removes the false notes they caused on the `Vocals` track:
 
 ```bash
 basic-pitch --model-serialization onnx --separate-stems --detect-sound airhorn --save-note-events --overwrite \
@@ -117,14 +117,16 @@ basic-pitch --model-serialization onnx --separate-stems --detect-sound airhorn -
 
 With `--save-note-events`, the start, end and confidence of each sound are also saved to `<name>_sound_events.csv`. Detection ([basic_pitch/sound_events.py](basic_pitch/sound_events.py)) runs a pretrained [YAMNet](https://huggingface.co/audiomagic/yamnet-onnx) model over the full mix. The 16 MB model is downloaded and checksum-verified on first use, and needs `onnxruntime` (included in `[multitrack]`).
 
+MIDI has no airhorn instrument, so the track imitates one: short brass hits in octaves that start high, slide down quickly and then stop dead. The instrument is Synth Brass 1 (program 62), and how close it sounds depends on what plays the file. For a real airhorn, put a sampler on the `Airhorn` track.
+
 Current limits:
 
-- The model needs about a second of sound, so it misses quick stabs by itself. When it is at least 80% confident about one airhorn, the start of that blast is used to find every repeat of the same sample. Stabs in a song with no long, clear blast are still missed.
+- The model needs about a second of sound, so it misses quick stabs by itself. When it is at least 80% confident about one airhorn, the start of that blast is used to find every repeat of the same sample, first in the full mix and then in the vocal stem. Stabs in a song with no long, clear blast are still missed.
 - An airhorn buried under other instruments, or a different airhorn sample from the clearest one, can be missed.
 - Start times are accurate to a few hundredths of a second for matched repeats, and to roughly half a second otherwise.
 - Accuracy has not been measured across a wide set of recordings.
-- Each note marks when the sound happens. Its pitch is a fixed placeholder.
-- The false notes on the other tracks are not removed.
+- The notes always use the same pitch and slide, whatever the airhorn in the recording sounds like. Notes are cut to half a second at most. The CSV keeps the real length.
+- Any `Vocals` note that starts during an airhorn, or within 0.05 seconds of one, is removed, including real singing. False notes on other tracks are not removed.
 
 ### Default Per-Stem Profiles (Fork)
 

@@ -46,8 +46,10 @@ from basic_pitch.inference import (
 )
 import basic_pitch.note_creation as infer
 from basic_pitch.sound_events import (
+    SOUND_CLASSES,
     SoundEvent,
     SoundEventModel,
+    add_repeats_from_stem,
     detect_sound_events,
     save_sound_events,
     sound_events_to_instrument,
@@ -55,6 +57,11 @@ from basic_pitch.sound_events import (
 
 DEFAULT_DEMUCS_MODEL = "htdemucs"
 STEM_TRACK_ORDER = ("vocals", "other", "guitar", "piano", "bass", "drums")
+
+# Demucs puts airhorns with the vocals, where they are written as false notes. Notes that start this close to a detected
+# sound are taken to be part of it.
+SOUND_STEM = "vocals"
+SOUND_NOTE_MARGIN_S = 0.05
 
 
 @dataclass(frozen=True)
@@ -300,6 +307,40 @@ def merge_stem_instruments(
     return merged
 
 
+def remove_sound_from_result(
+    result: StemTranscriptionResult, sound_events: Sequence[SoundEvent]
+) -> StemTranscriptionResult:
+    """Remove the notes that start during detected sounds, along with their pitch bends.
+
+    A real note that starts at the same moment as a sound is removed too.
+    """
+
+    def is_sound(start: float) -> bool:
+        return any(
+            event.start_time_s - SOUND_NOTE_MARGIN_S <= start < event.end_time_s + SOUND_NOTE_MARGIN_S
+            for event in sound_events
+        )
+
+    old = result.instrument
+    kept = [note for note in old.notes if not is_sound(note.start)]
+    removed = [note for note in old.notes if is_sound(note.start)]
+    instrument = pretty_midi.Instrument(program=old.program, is_drum=old.is_drum, name=old.name)
+    instrument.notes = kept
+    instrument.control_changes = old.control_changes
+    instrument.pitch_bends = [
+        bend
+        for bend in old.pitch_bends
+        if any(note.start <= bend.time <= note.end for note in kept)
+        or not any(note.start <= bend.time <= note.end for note in removed)
+    ]
+    return StemTranscriptionResult(
+        stem_name=result.stem_name,
+        instrument=instrument,
+        note_events=[event for event in result.note_events if not is_sound(event[0])],
+        model_output=result.model_output,
+    )
+
+
 def predict_multitrack(
     audio_path: Union[pathlib.Path, str],
     model_or_model_path: Union[Model, pathlib.Path, str] = ICASSP_2022_MODEL_PATH,
@@ -346,23 +387,13 @@ def predict_multitrack(
         mix_audio, _ = librosa.load(str(audio_path), sr=AUDIO_SAMPLE_RATE, mono=True)
 
     results: Dict[str, StemTranscriptionResult] = {}
+    sound_events: List[SoundEvent] = []
     if sound_labels:
-        # The full mix is used because separation can split one sound across several stems.
+        # The full mix comes first because separation can split one sound across several stems.
         print(f"Listening for sounds: {', '.join(sound_labels)}...")
         sound_events = detect_sound_events(
             mix_audio, AUDIO_SAMPLE_RATE, sound_event_model or SoundEventModel(), sound_labels
         )
-        for label in sound_labels:
-            sound_inst = sound_events_to_instrument(sound_events, label)
-            print(f"Found {len(sound_inst.notes)} {label} event(s)")
-            results[label] = StemTranscriptionResult(
-                stem_name=label,
-                instrument=sound_inst,
-                note_events=[
-                    (note.start, note.end, note.pitch, event.confidence, None)
-                    for note, event in zip(sound_inst.notes, (e for e in sound_events if e.label == label))
-                ],
-            )
 
     if midi_tempo is not None:
         resolved_tempo = float(midi_tempo)
@@ -380,6 +411,20 @@ def predict_multitrack(
             demucs_model_name=demucs_model,
             device=demucs_device,
             save_stems_dir=save_stems_dir,
+        )
+
+    for label in sound_labels:
+        events = [event for event in sound_events if event.label == label]
+        if SOUND_CLASSES[label].find_repeats and SOUND_STEM in stems_audio:
+            events = add_repeats_from_stem(stems_audio[SOUND_STEM], stems_sr, events)
+        sound_events = [event for event in sound_events if event.label != label] + events
+        print(f"Found {len(events)} {label} event(s)")
+        results[label] = StemTranscriptionResult(
+            stem_name=label,
+            instrument=sound_events_to_instrument(events, label),
+            note_events=[
+                (e.start_time_s, e.end_time_s, SOUND_CLASSES[label].midi_pitches[0], e.confidence, None) for e in events
+            ],
         )
 
     profiles: Dict[str, StemProfile] = dict(DEFAULT_STEM_PROFILES)
@@ -452,6 +497,12 @@ def predict_multitrack(
             note_events=note_events,
             model_output=model_output,
         )
+
+    if sound_events and SOUND_STEM in results:
+        before = len(results[SOUND_STEM].instrument.notes)
+        results[SOUND_STEM] = remove_sound_from_result(results[SOUND_STEM], sound_events)
+        after = len(results[SOUND_STEM].instrument.notes)
+        print(f"Removed {before - after} of {before} {SOUND_STEM} notes that were detected sounds")
 
     merged_midi = merge_stem_instruments(list(results.values()), midi_tempo=resolved_tempo)
     return results, merged_midi

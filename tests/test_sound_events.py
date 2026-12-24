@@ -20,14 +20,17 @@ import pathlib
 import sys
 from typing import Any, Dict, List, Tuple
 
+import mido
 import numpy as np
 import numpy.typing as npt
+import pretty_midi
 import pytest
 from scipy.io import wavfile
 
 from basic_pitch import predict, sound_events
+from basic_pitch.note_creation import NoteEvent
 from basic_pitch.sound_events import SOUND_CLASSES, SoundEvent, SoundEventModel
-from basic_pitch.stems import predict_multitrack
+from basic_pitch.stems import StemTranscriptionResult, predict_multitrack, remove_sound_from_result
 
 AIRHORN = SOUND_CLASSES["airhorn"]
 N_FRAMES = 10
@@ -129,11 +132,102 @@ def test_quick_repeats_are_found_from_one_clear_example(sample_rate: int) -> Non
 
 
 def test_sound_events_to_instrument() -> None:
-    events = [SoundEvent(1.0, 2.0, "airhorn", 0.9), SoundEvent(3.0, 4.0, "something else", 0.9)]
+    events = [
+        SoundEvent(1.0, 1.1, "airhorn", 0.9),
+        SoundEvent(2.0, 4.0, "airhorn", 0.9),
+        SoundEvent(5.0, 6.0, "something else", 0.9),
+    ]
     instrument = sound_events.sound_events_to_instrument(events, "airhorn")
     assert instrument.name == "Airhorn"
     assert instrument.is_drum is False
-    assert [(n.start, n.end, n.pitch) for n in instrument.notes] == [(1.0, 2.0, AIRHORN.midi_pitch)]
+    # Quick stabs keep their length and long blasts are cut short.
+    assert [(n.start, round(n.end, 6), n.pitch) for n in instrument.notes] == [
+        (start, end, pitch)
+        for start, end in [(1.0, 1.1), (2.0, 2.0 + AIRHORN.midi_max_note_s)]
+        for pitch in AIRHORN.midi_pitches
+    ]
+
+    # Every hit starts high and slides down.
+    for note in instrument.notes:
+        bends = [b.pitch for b in instrument.pitch_bends if note.start <= b.time < note.end]
+        assert bends[0] == round(8191 * AIRHORN.midi_slide_semitones / sound_events.MIDI_BEND_RANGE_SEMITONES)
+        assert bends == sorted(bends, reverse=True)
+        assert bends[-1] < bends[0] / 2
+
+
+@pytest.mark.parametrize("tempo", [40.0, 136.0, 240.0])
+def test_each_hit_starts_loud_and_ends_silent(tmp_path: pathlib.Path, tempo: float) -> None:
+    midi = pretty_midi.PrettyMIDI(initial_tempo=tempo)
+    # The second hit starts exactly when the first one ends.
+    events = [SoundEvent(1.0, 1.08, "airhorn", 0.9), SoundEvent(1.08, 1.16, "airhorn", 0.9)]
+    midi.instruments.append(sound_events.sound_events_to_instrument(events, "airhorn"))
+    midi.write(str(tmp_path / "airhorn.mid"))
+    volume, at_start = 127, []
+    for message in mido.MidiFile(tmp_path / "airhorn.mid").tracks[1]:
+        if message.type == "control_change" and message.control == sound_events.MIDI_EXPRESSION:
+            volume = message.value
+        elif message.type == "note_on" and message.velocity > 0:
+            at_start.append(volume)
+    assert at_start == [127] * 2 * len(AIRHORN.midi_pitches)
+    assert volume == 0
+
+
+@pytest.mark.parametrize("tempo", [40.0, 136.0, 240.0])
+def test_the_saved_file_sets_the_pitch_wheel_range_before_using_it(tmp_path: pathlib.Path, tempo: float) -> None:
+    midi = pretty_midi.PrettyMIDI(initial_tempo=tempo)
+    midi.instruments.append(sound_events.sound_events_to_instrument([SoundEvent(1.0, 1.1, "airhorn", 0.9)], "airhorn"))
+    midi.write(str(tmp_path / "airhorn.mid"))
+    messages = mido.MidiFile(tmp_path / "airhorn.mid").tracks[1]
+    controls = [(m.control, m.value) for m in messages if m.type == "control_change"]
+    assert set(controls[:2]) == {(101, 0), (100, 0)}
+    assert controls[2] == (6, sound_events.MIDI_BEND_RANGE_SEMITONES)
+    types = [m.type for m in messages]
+    assert types.index("pitchwheel") < types.index("note_on")
+
+
+def test_a_stem_reveals_repeats_hidden_in_the_mix() -> None:
+    sample_rate = 22050
+    rng = np.random.default_rng(0)
+    stem = rng.normal(0, 0.001, 8 * sample_rate).astype(np.float32)
+    starts = [1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 3.0, 5.0, 5.2]
+    for start in starts:
+        horn = _horn(1.2 if start == 3.0 else 0.08, sample_rate, 7)
+        stem[int(start * sample_rate) : int(start * sample_rate) + len(horn)] += horn.astype(np.float32)
+
+    def event(start: float, length: float = 0.08) -> SoundEvent:
+        return SoundEvent(start, start + length, "airhorn", 0.95 if start == 3.0 else 0.8)
+
+    # The mix is missing 1.6 and 5.2, and hears 1.4 as running on through 1.6.
+    known = [event(1.0), event(1.2), event(1.4, 0.4), event(1.8), event(2.0), event(3.0, 1.2), event(5.0)]
+    events = sound_events.add_repeats_from_stem(stem, sample_rate, known)
+    np.testing.assert_allclose([e.start_time_s for e in events], starts, atol=0.03)
+    assert all(a.end_time_s <= b.start_time_s for a, b in zip(events, events[1:]))
+
+    # A stem without the known repeats is not trusted, and neither is one that cannot be checked.
+    unrelated = rng.normal(0, 0.1, 8 * sample_rate).astype(np.float32)
+    assert sound_events.add_repeats_from_stem(unrelated, sample_rate, known) == known
+    assert sound_events.add_repeats_from_stem(stem, sample_rate, known[-2:]) == known[-2:]
+    assert sound_events.add_repeats_from_stem(stem, sample_rate, []) == []
+
+
+def test_remove_sound_from_result() -> None:
+    instrument = pretty_midi.Instrument(program=53, name="Vocals")
+    times = [(0.5, 1.5), (1.0, 1.1), (2.0, 2.2), (2.2, 2.4)]
+    instrument.notes = [pretty_midi.Note(90, 60 + i, start, end) for i, (start, end) in enumerate(times)]
+    instrument.pitch_bends = [pretty_midi.PitchBend(i, time) for i, time in enumerate([0.6, 1.05, 2.1, 2.3, 3.0])]
+    note_events: List[NoteEvent] = [(start, end, 60 + i, 0.7, None) for i, (start, end) in enumerate(times)]
+    result = StemTranscriptionResult("vocals", instrument, note_events)
+
+    cleaned = remove_sound_from_result(
+        result, [SoundEvent(0.98, 1.1, "airhorn", 0.9), SoundEvent(2.0, 2.1, "airhorn", 0.9)]
+    )
+
+    # Notes that began before a sound, or well after it, are kept.
+    assert [n.start for n in cleaned.instrument.notes] == [0.5, 2.2]
+    assert [e[0] for e in cleaned.note_events] == [0.5, 2.2]
+    assert [b.time for b in cleaned.instrument.pitch_bends] == [0.6, 1.05, 2.3, 3.0]
+    assert (cleaned.instrument.name, cleaned.instrument.program) == ("Vocals", 53)
+    assert len(result.instrument.notes) == 4
 
 
 def test_save_sound_events(tmp_path: pathlib.Path) -> None:
@@ -187,7 +281,7 @@ def test_predict_multitrack_adds_a_track_for_each_sound(tmp_path: pathlib.Path) 
     assert [inst.name for inst in midi.instruments] == ["Airhorn"]
     ((start, end, pitch, confidence, bends),) = results["airhorn"].note_events
     np.testing.assert_allclose((start, end, confidence), (1.68, 2.64, 0.9), atol=1e-6)
-    assert (pitch, bends) == (AIRHORN.midi_pitch, None)
+    assert (pitch, bends) == (AIRHORN.midi_pitches[0], None)
 
 
 def test_detect_sound_flag_requires_stems(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
