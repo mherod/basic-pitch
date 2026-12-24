@@ -17,13 +17,13 @@
 
 import pathlib
 from collections import defaultdict
-from typing import DefaultDict, Dict, List, Optional, Tuple, Union
+from typing import DefaultDict, Dict, List, Optional, Sequence, Tuple, Union
 import mir_eval
 import librosa
-import resampy
 import numpy as np
 import pretty_midi
 import scipy
+import scipy.ndimage
 from scipy.io import wavfile
 
 from basic_pitch.constants import (
@@ -49,8 +49,182 @@ MIDI_VELOCITY_SCALE = 127
 PITCH_BEND_SCALE = 4096
 
 
+NoteEvent = Tuple[float, float, int, float, Optional[Sequence[Union[int, float]]]]
+
+
+def apply_rms_gate(
+    output: Dict[str, np.ndarray],
+    audio: np.ndarray,
+    rms_gate_db: float,
+    sample_rate: int = AUDIO_SAMPLE_RATE,
+    hop_length: int = FFT_HOP,
+    dilate_frames: int = 2,
+) -> Dict[str, np.ndarray]:
+    """Suppress model note/onset activations on frames below a relative RMS floor.
+
+    Because Basic Pitch's NormalizedLog layer min-max normalizes every 2-second window
+    independently, silent or bleed-only sections (especially in separated stems) get
+    amplified to full scale and produce false-positive notes. Gating against the track's
+    95th-percentile RMS removes these hallucinations without affecting active passages.
+
+    Args:
+        output: Raw model output dictionary containing 'note', 'onset', and 'contour'.
+        audio: Mono audio waveform corresponding to output.
+        rms_gate_db: Relative threshold in dB below the 95th-percentile RMS (e.g. -30.0).
+        sample_rate: Sample rate of audio.
+        hop_length: STFT/CQT hop length matching model annotation frames.
+        dilate_frames: Number of frames to expand active regions on each side so note
+            attacks and releases near the gate boundary are preserved.
+
+    Returns:
+        A shallow-copied model output dictionary with gated 'note' and 'onset' arrays.
+    """
+    n_frames = output["note"].shape[0]
+    if n_frames == 0:
+        return {k: v.copy() for k, v in output.items()}
+
+    rms = librosa.feature.rms(y=audio.astype(np.float32), frame_length=2048, hop_length=hop_length)[0]
+    if rms.size == 0:
+        active_mask = np.zeros(n_frames, dtype=bool)
+    else:
+        src_x = np.linspace(0.0, 1.0, num=rms.size)
+        dst_x = np.linspace(0.0, 1.0, num=n_frames)
+        rms_aligned = np.interp(dst_x, src_x, rms)
+        ref_rms = float(np.percentile(rms_aligned, 95))
+        if ref_rms < 1e-7:
+            active_mask = np.zeros(n_frames, dtype=bool)
+        else:
+            db = 20.0 * np.log10((rms_aligned + 1e-9) / ref_rms)
+            active_mask = db >= rms_gate_db
+            if dilate_frames > 0 and np.any(active_mask):
+                active_mask = scipy.ndimage.binary_dilation(active_mask, iterations=dilate_frames)
+
+    mask = active_mask[:, np.newaxis].astype(output["note"].dtype)
+    return {
+        "note": output["note"] * mask,
+        "onset": output["onset"] * mask,
+        "contour": output["contour"],
+    }
+
+
+def apply_audio_velocity(
+    note_events: Sequence[NoteEvent],
+    audio: np.ndarray,
+    sample_rate: int = AUDIO_SAMPLE_RATE,
+    dynamic_range_db: float = 36.0,
+    min_scale: float = 0.25,
+) -> List[NoteEvent]:
+    """Modulate note amplitudes using actual local audio loudness.
+
+    Args:
+        note_events: List of note events (start_s, end_s, pitch, amplitude, pitch_bends).
+        audio: Mono audio waveform.
+        sample_rate: Sample rate of audio.
+        dynamic_range_db: Decibel span mapped from min_scale to 1.0.
+        min_scale: Minimum velocity scale floor for quiet active notes.
+
+    Returns:
+        Updated list of note events with dynamics-aware amplitudes in [0, 1].
+    """
+    if not note_events or audio.size == 0:
+        return list(note_events)
+
+    rms = librosa.feature.rms(y=audio.astype(np.float32), frame_length=2048, hop_length=FFT_HOP)[0]
+    ref_rms = float(np.percentile(rms, 95)) if rms.size > 0 else 0.0
+    if ref_rms < 1e-7:
+        return list(note_events)
+
+    updated: List[NoteEvent] = []
+    n_samples = audio.shape[0]
+    for start_s, end_s, pitch, amplitude, pitch_bend in note_events:
+        s_idx = max(0, min(n_samples - 1, int(round(start_s * sample_rate))))
+        e_idx = max(s_idx + 1, min(n_samples, int(round(end_s * sample_rate))))
+        seg = audio[s_idx:e_idx]
+        seg_rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2))) if seg.size > 0 else 0.0
+        db = 20.0 * np.log10((seg_rms + 1e-9) / ref_rms)
+        loudness = float(np.clip((db + dynamic_range_db) / dynamic_range_db, 0.0, 1.0))
+        loudness_scaled = min_scale + (1.0 - min_scale) * loudness
+        blended = float(np.clip(0.35 * amplitude + 0.65 * loudness_scaled, 0.05, 1.0))
+        updated.append((start_s, end_s, pitch, blended, pitch_bend))
+    return updated
+
+
+def filter_monophonic_notes(
+    note_events: Sequence[NoteEvent],
+    suppress_harmonics: bool = True,
+    harmonic_ratio: float = 0.9,
+    min_duration_s: float = 0.03,
+) -> List[NoteEvent]:
+    """Clean overlapping notes for monophonic stems such as bass or lead vocals.
+
+    Suppresses weaker simultaneous octave (+12) and octave+fifth (+19) harmonic ghosts,
+    then resolves remaining overlaps by keeping the stronger simultaneous onset or
+    trimming an earlier note when a new note starts.
+    """
+    if len(note_events) <= 1:
+        return list(note_events)
+
+    sorted_events = sorted(note_events, key=lambda n: (n[0], -n[3]))
+
+    if suppress_harmonics:
+        keep = [True] * len(sorted_events)
+        for i, (s_i, e_i, p_i, a_i, _) in enumerate(sorted_events):
+            if not keep[i]:
+                continue
+            for j in range(i + 1, len(sorted_events)):
+                s_j, e_j, p_j, a_j, _ = sorted_events[j]
+                if s_j >= e_i:
+                    break
+                if not keep[j]:
+                    continue
+                overlap = min(e_i, e_j) - max(s_i, s_j)
+                shortest = max(1e-6, min(e_i - s_i, e_j - s_j))
+                if overlap / shortest < 0.5:
+                    continue
+                diff = p_j - p_i
+                if diff in (12, 19, 24) and a_j <= a_i * harmonic_ratio:
+                    keep[j] = False
+                elif -diff in (12, 19, 24) and a_i <= a_j * harmonic_ratio:
+                    keep[i] = False
+                    break
+        sorted_events = [ev for ev, k in zip(sorted_events, keep) if k]
+
+    monophonic: List[NoteEvent] = []
+    for ev in sorted_events:
+        start_s, end_s, pitch, amp, pb = ev
+        if not monophonic:
+            monophonic.append(ev)
+            continue
+
+        prev_s, prev_e, prev_p, prev_a, prev_pb = monophonic[-1]
+        if start_s >= prev_e:
+            monophonic.append(ev)
+            continue
+
+        # Near-simultaneous attacks: keep the stronger note
+        if start_s - prev_s < min_duration_s:
+            if amp > prev_a:
+                monophonic[-1] = ev
+            continue
+
+        # Trim the previous note so it hands off cleanly to the new note
+        new_prev_end = start_s
+        if new_prev_end - prev_s >= min_duration_s:
+            trimmed_pb: Optional[Sequence[Union[int, float]]] = prev_pb
+            if prev_pb and prev_e > prev_s:
+                frac = (new_prev_end - prev_s) / (prev_e - prev_s)
+                keep_n = max(1, int(round(len(prev_pb) * frac)))
+                trimmed_pb = list(prev_pb[:keep_n])
+            monophonic[-1] = (prev_s, new_prev_end, prev_p, prev_a, trimmed_pb)
+            monophonic.append(ev)
+        elif amp > prev_a:
+            monophonic[-1] = ev
+
+    return monophonic
+
+
 def model_output_to_notes(
-    output: Dict[str, np.array],
+    output: Dict[str, np.ndarray],
     onset_thresh: float,
     frame_thresh: float,
     infer_onsets: bool = True,
@@ -61,18 +235,26 @@ def model_output_to_notes(
     multiple_pitch_bends: bool = False,
     melodia_trick: bool = True,
     midi_tempo: float = 120,
-) -> Tuple[pretty_midi.PrettyMIDI, List[Tuple[float, float, int, float, Optional[List[int]]]]]:
+    energy_tol: int = ENERGY_TOLERANCE,
+    smooth_pitch_bends: bool = False,
+    pitch_bend_range_semitones: int = 2,
+    reset_pitch_bends: bool = False,
+    instrument_program: int = 4,
+    instrument_name: str = "",
+    monophonic: bool = False,
+) -> Tuple[pretty_midi.PrettyMIDI, List[NoteEvent]]:
     """Convert model output to MIDI
 
     Args:
         output: A dictionary with shape
             {
-                'frame': array of shape (n_times, n_freqs),
+                'note': array of shape (n_times, n_freqs),
                 'onset': array of shape (n_times, n_freqs),
                 'contour': array of shape (n_times, 3*n_freqs)
             }
             representing the output of the basic pitch model.
         onset_thresh: Minimum amplitude of an onset activation to be considered an onset.
+        frame_thresh: Minimum amplitude of a frame activation for a note to remain active.
         infer_onsets: If True, add additional onsets when there are large differences in frame amplitudes.
         min_note_len: The minimum allowed note length in frames.
         min_freq: Minimum allowed output frequency, in Hz. If None, all frequencies are used.
@@ -80,10 +262,18 @@ def model_output_to_notes(
         include_pitch_bends: If True, include pitch bends.
         multiple_pitch_bends: If True, allow overlapping notes in midi file to have pitch bends.
         melodia_trick: Use the melodia post-processing step.
+        midi_tempo: Initial tempo in BPM for the resulting MIDI file.
+        energy_tol: Maximum consecutive below-threshold frames bridged within a note.
+        smooth_pitch_bends: Use parabolic sub-bin interpolation and smoothing for pitch bends.
+        pitch_bend_range_semitones: Semitone range for MIDI pitch bend wheel (default 2).
+        reset_pitch_bends: Emit a zero pitch-bend reset at the end of each bent note.
+        instrument_program: General MIDI program number (default 4, Electric Piano 1).
+        instrument_name: Track name assigned to the MIDI instrument.
+        monophonic: If True, suppress harmonic ghosts and resolve note overlaps monophonically.
 
     Returns:
         midi : pretty_midi.PrettyMIDI object
-        note_events: A list of note event tuples (start_time_s, end_time_s, pitch_midi, amplitude)
+        note_events: A list of note event tuples (start_time_s, end_time_s, pitch_midi, amplitude, pitch_bends)
     """
     frames = output["note"]
     onsets = output["onset"]
@@ -99,19 +289,32 @@ def model_output_to_notes(
         min_freq=min_freq,
         max_freq=max_freq,
         melodia_trick=melodia_trick,
+        energy_tol=energy_tol,
     )
     if include_pitch_bends:
-        estimated_notes_with_pitch_bend = get_pitch_bends(contours, estimated_notes)
+        estimated_notes_with_pitch_bend = get_pitch_bends(contours, estimated_notes, smooth=smooth_pitch_bends)
     else:
         estimated_notes_with_pitch_bend = [(note[0], note[1], note[2], note[3], None) for note in estimated_notes]
 
     times_s = model_frames_to_time(contours.shape[0])
-    estimated_notes_time_seconds = [
-        (times_s[note[0]], times_s[note[1]], note[2], note[3], note[4]) for note in estimated_notes_with_pitch_bend
+    estimated_notes_time_seconds: List[NoteEvent] = [
+        (float(times_s[note[0]]), float(times_s[note[1]]), note[2], note[3], note[4])
+        for note in estimated_notes_with_pitch_bend
     ]
 
+    if monophonic:
+        estimated_notes_time_seconds = filter_monophonic_notes(estimated_notes_time_seconds)
+
     return (
-        note_events_to_midi(estimated_notes_time_seconds, multiple_pitch_bends, midi_tempo),
+        note_events_to_midi(
+            estimated_notes_time_seconds,
+            multiple_pitch_bends=multiple_pitch_bends,
+            midi_tempo=midi_tempo,
+            instrument_program=instrument_program,
+            instrument_name=instrument_name,
+            pitch_bend_range_semitones=pitch_bend_range_semitones,
+            reset_pitch_bends=reset_pitch_bends,
+        ),
         estimated_notes_time_seconds,
     )
 
@@ -129,8 +332,8 @@ def sonify_midi(midi: pretty_midi.PrettyMIDI, save_path: Union[pathlib.Path, str
 
 
 def sonify_salience(
-    gram: np.array, semitone_resolution: float, save_path: Optional[str] = None, thresh: float = 0.2
-) -> Tuple[np.array, int]:
+    gram: np.ndarray, semitone_resolution: float, save_path: Optional[str] = None, thresh: float = 0.2
+) -> Tuple[np.ndarray, int]:
     """Sonify a salience matrix.
 
     Args:
@@ -144,9 +347,9 @@ def sonify_salience(
         A tuple of the sonified salience as an audio signal and the associated sample rate.
     """
     freqs = librosa.core.cqt_frequencies(
-        n_bins=ANNOTATIONS_N_SEMITONES * semitone_resolution,
+        n_bins=int(ANNOTATIONS_N_SEMITONES * semitone_resolution),
         fmin=ANNOTATIONS_BASE_FREQUENCY,
-        bins_per_octave=12 * semitone_resolution,
+        bins_per_octave=int(12 * semitone_resolution),
     )
     # this function is slow - for speed, only sonify frequencies below
     # sonify_fs/2 Hz (e.g. 1000 Hz)
@@ -154,18 +357,18 @@ def sonify_salience(
     times = librosa.core.frames_to_time(
         np.arange(gram.shape[1]),
         sr=AUDIO_SAMPLE_RATE,
-        hop_length=AUDIO_N_SAMPLES / ANNOT_N_FRAMES,  # THIS IS THE CORRECT HOP!!
+        hop_length=int(round(AUDIO_N_SAMPLES / ANNOT_N_FRAMES)),  # THIS IS THE CORRECT HOP!!
     )
     gram[gram < thresh] = 0
     y = mir_eval.sonify.time_frequency(gram[:max_freq_idx, :], freqs[:max_freq_idx], times, fs=SONIFY_FS)
     if save_path:
-        y_resamp = resampy.resample(y, SONIFY_FS, 44100)
+        y_resamp = librosa.resample(y, orig_sr=SONIFY_FS, target_sr=44100)
         wavfile.write(save_path, 44100, y_resamp)
 
     return y, SONIFY_FS
 
 
-def midi_pitch_to_contour_bin(pitch_midi: int) -> np.array:
+def midi_pitch_to_contour_bin(pitch_midi: int) -> np.ndarray:
     """Convert midi pitch to conrresponding index in contour matrix
 
     Args:
@@ -176,14 +379,19 @@ def midi_pitch_to_contour_bin(pitch_midi: int) -> np.array:
 
     """
     pitch_hz = librosa.midi_to_hz(pitch_midi)
-    return 12.0 * CONTOURS_BINS_PER_SEMITONE * np.log2(pitch_hz / ANNOTATIONS_BASE_FREQUENCY)
+    bin_idx: np.ndarray = 12.0 * CONTOURS_BINS_PER_SEMITONE * np.log2(pitch_hz / ANNOTATIONS_BASE_FREQUENCY)
+    return bin_idx
 
 
 def get_pitch_bends(
-    contours: np.ndarray, note_events: List[Tuple[int, int, int, float]], n_bins_tolerance: int = 25
-) -> List[Tuple[int, int, int, float, Optional[List[int]]]]:
+    contours: np.ndarray,
+    note_events: List[Tuple[int, int, int, float]],
+    n_bins_tolerance: int = 25,
+    smooth: bool = False,
+) -> List[Tuple[int, int, int, float, Optional[List[Union[int, float]]]]]:
     """Given note events and contours, estimate pitch bends per note.
-    Pitch bends are represented as a sequence of evenly spaced midi pitch bend control units.
+    Pitch bends are represented as a sequence of evenly spaced midi pitch bend control units
+    (in units of 1/3 semitones).
     The time stamps of each pitch bend can be inferred by computing an evenly spaced grid between
     the start and end times of each note event.
 
@@ -191,13 +399,15 @@ def get_pitch_bends(
         contours: Matrix of estimated pitch contours
         note_events: note event tuple
         n_bins_tolerance: Pitch bend estimation range. Defaults to 25.
+        smooth: If True, apply parabolic sub-bin interpolation and light temporal smoothing
+            to eliminate 33-cent staircase jumps and single-frame outliers.
 
     Returns:
         note events with pitch bends
     """
     window_length = n_bins_tolerance * 2 + 1
     freq_gaussian = scipy.signal.windows.gaussian(window_length, std=5)
-    note_events_with_pitch_bends = []
+    note_events_with_pitch_bends: List[Tuple[int, int, int, float, Optional[List[Union[int, float]]]]] = []
     for start_idx, end_idx, pitch_midi, amplitude in note_events:
         freq_idx = int(np.round(midi_pitch_to_contour_bin(pitch_midi)))
         freq_start_idx = np.max([freq_idx - n_bins_tolerance, 0])
@@ -212,43 +422,82 @@ def get_pitch_bends(
         )
         pb_shift = n_bins_tolerance - np.max([0, n_bins_tolerance - freq_idx])
 
-        bends: Optional[List[int]] = list(
-            np.argmax(pitch_bend_submatrix, axis=1) - pb_shift
-        )  # this is in units of 1/3 semitones
+        peak_indices = np.argmax(pitch_bend_submatrix, axis=1)
+        if not smooth:
+            bends: Optional[List[Union[int, float]]] = list(
+                peak_indices - pb_shift
+            )  # this is in units of 1/3 semitones
+        else:
+            n_t, n_f = pitch_bend_submatrix.shape
+            refined = peak_indices.astype(np.float64)
+            for t in range(n_t):
+                k = int(peak_indices[t])
+                if 0 < k < n_f - 1:
+                    y0 = float(pitch_bend_submatrix[t, k - 1])
+                    y1 = float(pitch_bend_submatrix[t, k])
+                    y2 = float(pitch_bend_submatrix[t, k + 1])
+                    denom = y0 - 2.0 * y1 + y2
+                    if denom < -1e-9:
+                        delta = 0.5 * (y0 - y2) / denom
+                        refined[t] += float(np.clip(delta, -0.5, 0.5))
+            offsets = refined - float(pb_shift)
+            if offsets.size >= 3:
+                offsets = scipy.ndimage.median_filter(offsets, size=3, mode="nearest")
+                kernel = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+                offsets = np.convolve(np.pad(offsets, 1, mode="edge"), kernel, mode="valid")
+            bends = [float(x) for x in offsets]
+
         note_events_with_pitch_bends.append((start_idx, end_idx, pitch_midi, amplitude, bends))
     return note_events_with_pitch_bends
 
 
 def note_events_to_midi(
-    note_events_with_pitch_bends: List[Tuple[float, float, int, float, Optional[List[int]]]],
+    note_events_with_pitch_bends: Sequence[NoteEvent],
     multiple_pitch_bends: bool = False,
     midi_tempo: float = 120,
+    instrument_program: int = 4,
+    instrument_name: str = "",
+    pitch_bend_range_semitones: int = 2,
+    reset_pitch_bends: bool = False,
 ) -> pretty_midi.PrettyMIDI:
     """Create a pretty_midi object from note events
 
     Args:
-        note_events : list of tuples [(start_time_seconds, end_time_seconds, pitch_midi, amplitude)]
+        note_events_with_pitch_bends : list of tuples
+            [(start_time_seconds, end_time_seconds, pitch_midi, amplitude, pitch_bends)]
             where amplitude is a number between 0 and 1
         multiple_pitch_bends : If True, allow overlapping notes to have pitch bends
             Note: this will assign each pitch to its own midi instrument, as midi does not yet
             support per-note pitch bends
+        midi_tempo : Initial tempo in BPM for the MIDI file.
+        instrument_program : General MIDI program number (default 4, Electric Piano 1).
+        instrument_name : Track name assigned to the MIDI instrument.
+        pitch_bend_range_semitones : Pitch wheel range in semitones (default 2). When != 2,
+            writes standard MIDI RPN 0,0 Pitch Bend Sensitivity control changes.
+        reset_pitch_bends : If True, emit a zero pitch-bend reset at the end of each bent note
+            so subsequent unbent notes are not shifted out of tune.
 
     Returns:
         pretty_midi.PrettyMIDI() object
 
     """
     mid = pretty_midi.PrettyMIDI(initial_tempo=midi_tempo)
+    events = list(note_events_with_pitch_bends)
     if not multiple_pitch_bends:
-        note_events_with_pitch_bends = drop_overlapping_pitch_bends(note_events_with_pitch_bends)
+        events = drop_overlapping_pitch_bends(events)
 
-    piano_program = pretty_midi.instrument_name_to_program("Electric Piano 1")
+    pb_scale = N_PITCH_BEND_TICKS / float(pitch_bend_range_semitones)
     instruments: DefaultDict[int, pretty_midi.Instrument] = defaultdict(
-        lambda: pretty_midi.Instrument(program=piano_program)
+        lambda: pretty_midi.Instrument(program=instrument_program, name=instrument_name)
     )
-    for start_time, end_time, note_number, amplitude, pitch_bend in note_events_with_pitch_bends:
+    if not events:
+        instruments[0]
+
+    for start_time, end_time, note_number, amplitude, pitch_bend in events:
         instrument = instruments[note_number] if multiple_pitch_bends else instruments[0]
+        velocity = int(np.clip(np.round(MIDI_VELOCITY_SCALE * amplitude), 1, MIDI_VELOCITY_SCALE))
         note = pretty_midi.Note(
-            velocity=int(np.round(MIDI_VELOCITY_SCALE * amplitude)),
+            velocity=velocity,
             pitch=note_number,
             start=start_time,
             end=end_time,
@@ -257,23 +506,39 @@ def note_events_to_midi(
         if not pitch_bend:
             continue
         pitch_bend_times = np.linspace(start_time, end_time, len(pitch_bend))
-        pitch_bend_midi_ticks = np.round(np.array(pitch_bend) * PITCH_BEND_SCALE / CONTOURS_BINS_PER_SEMITONE).astype(
-            int
-        )
-        # This supports pitch bends up to 2 semitones
-        # If we estimate pitch bends above/below 2 semitones, crop them here when adding them to the midi file
+        pitch_bend_midi_ticks = np.round(
+            np.array(pitch_bend, dtype=np.float64) * pb_scale / CONTOURS_BINS_PER_SEMITONE
+        ).astype(int)
         pitch_bend_midi_ticks[pitch_bend_midi_ticks > N_PITCH_BEND_TICKS - 1] = N_PITCH_BEND_TICKS - 1
         pitch_bend_midi_ticks[pitch_bend_midi_ticks < -N_PITCH_BEND_TICKS] = -N_PITCH_BEND_TICKS
         for pb_time, pb_midi in zip(pitch_bend_times, pitch_bend_midi_ticks):
-            instrument.pitch_bends.append(pretty_midi.PitchBend(pb_midi, pb_time))
+            instrument.pitch_bends.append(pretty_midi.PitchBend(int(pb_midi), float(pb_time)))
+        if reset_pitch_bends:
+            instrument.pitch_bends.append(pretty_midi.PitchBend(0, float(end_time)))
+
+    if pitch_bend_range_semitones != 2:
+        for instrument in instruments.values():
+            if instrument.pitch_bends:
+                # Standard MIDI RPN 0,0: Pitch Bend Sensitivity
+                instrument.control_changes.extend(
+                    [
+                        pretty_midi.ControlChange(101, 0, 0.0),
+                        pretty_midi.ControlChange(100, 0, 0.0),
+                        pretty_midi.ControlChange(6, int(np.clip(pitch_bend_range_semitones, 1, 24)), 0.0),
+                        pretty_midi.ControlChange(38, 0, 0.0),
+                        pretty_midi.ControlChange(101, 127, 0.0),
+                        pretty_midi.ControlChange(100, 127, 0.0),
+                    ]
+                )
+
     mid.instruments.extend(instruments.values())
 
     return mid
 
 
 def drop_overlapping_pitch_bends(
-    note_events_with_pitch_bends: List[Tuple[float, float, int, float, Optional[List[int]]]],
-) -> List[Tuple[float, float, int, float, Optional[List[int]]]]:
+    note_events_with_pitch_bends: Sequence[NoteEvent],
+) -> List[NoteEvent]:
     """Drop pitch bends from any notes that overlap in time with another note"""
     note_events = sorted(note_events_with_pitch_bends)
     for i in range(len(note_events) - 1):
@@ -286,7 +551,7 @@ def drop_overlapping_pitch_bends(
     return note_events
 
 
-def get_infered_onsets(onsets: np.array, frames: np.array, n_diff: int = 2) -> np.array:
+def get_infered_onsets(onsets: np.ndarray, frames: np.ndarray, n_diff: int = 2) -> np.ndarray:
     """Infer onsets from large changes in frame amplitudes.
 
     Args:
@@ -304,16 +569,20 @@ def get_infered_onsets(onsets: np.array, frames: np.array, n_diff: int = 2) -> n
     frame_diff = np.min(diffs, axis=0)
     frame_diff[frame_diff < 0] = 0
     frame_diff[:n_diff, :] = 0
-    frame_diff = np.max(onsets) * frame_diff / np.max(frame_diff)  # rescale to have the same max as onsets
+    frame_diff_max = np.max(frame_diff)
+    if frame_diff_max > 0:
+        frame_diff = np.max(onsets) * frame_diff / frame_diff_max  # rescale to have the same max as onsets
 
-    max_onsets_diff = np.max([onsets, frame_diff], axis=0)  # use the max of the predicted onsets and the differences
+    max_onsets_diff: np.ndarray = np.max(
+        [onsets, frame_diff], axis=0
+    )  # use the max of the predicted onsets and the differences
 
     return max_onsets_diff
 
 
 def constrain_frequency(
-    onsets: np.array, frames: np.array, max_freq: Optional[float], min_freq: Optional[float]
-) -> Tuple[np.array, np.array]:
+    onsets: np.ndarray, frames: np.ndarray, max_freq: Optional[float], min_freq: Optional[float]
+) -> Tuple[np.ndarray, np.ndarray]:
     """Zero out activations above or below the max/min frequencies
 
     Args:
@@ -326,14 +595,16 @@ def constrain_frequency(
        The onset and frame activation matrices, with frequencies outside the min and max
        frequency set to 0.
     """
+    onsets = onsets.copy()
+    frames = frames.copy()
     n_freqs = onsets.shape[1]
     min_freq_idx = 0
     max_freq_idx = n_freqs
 
     if min_freq is not None:
-        min_freq_idx = int(np.round(librosa.hz_to_midi(min_freq) - MIDI_OFFSET))
+        min_freq_idx = max(0, min(n_freqs, int(np.round(librosa.hz_to_midi(min_freq) - MIDI_OFFSET))))
     if max_freq is not None:
-        max_freq_idx = int(np.round(librosa.hz_to_midi(max_freq) - MIDI_OFFSET))
+        max_freq_idx = max(0, min(n_freqs, int(np.round(librosa.hz_to_midi(max_freq) - MIDI_OFFSET))))
 
     onsets[:, :min_freq_idx] = 0
     frames[:, :min_freq_idx] = 0
@@ -353,13 +624,13 @@ def model_frames_to_time(n_frames: int) -> np.ndarray:
     window_offset = (FFT_HOP / AUDIO_SAMPLE_RATE) * (
         ANNOT_N_FRAMES - (AUDIO_N_SAMPLES / FFT_HOP)
     ) + MAGIC_ALIGNMENT_OFFSET
-    times = original_times - (window_offset * window_numbers)
+    times: np.ndarray = np.asarray(original_times - (window_offset * window_numbers))
     return times
 
 
 def output_to_notes_polyphonic(
-    frames: np.array,
-    onsets: np.array,
+    frames: np.ndarray,
+    onsets: np.ndarray,
     onset_thresh: float,
     frame_thresh: float,
     min_note_len: int,
@@ -436,12 +707,12 @@ def output_to_notes_polyphonic(
             remaining_energy[note_start_idx:i, freq_idx - 1] = 0
 
         # add the note
-        amplitude = np.mean(frames[note_start_idx:i, freq_idx])
+        amplitude = float(np.mean(frames[note_start_idx:i, freq_idx]))
         note_events.append(
             (
-                note_start_idx,
-                i,
-                freq_idx + MIDI_OFFSET,
+                int(note_start_idx),
+                int(i),
+                int(freq_idx + MIDI_OFFSET),
                 amplitude,
             )
         )
@@ -498,12 +769,12 @@ def output_to_notes_polyphonic(
                 continue
 
             # add the note
-            amplitude = np.mean(frames[i_start:i_end, freq_idx])
+            amplitude = float(np.mean(frames[i_start:i_end, freq_idx]))
             note_events.append(
                 (
-                    i_start,
-                    i_end,
-                    freq_idx + MIDI_OFFSET,
+                    int(i_start),
+                    int(i_end),
+                    int(freq_idx + MIDI_OFFSET),
                     amplitude,
                 )
             )

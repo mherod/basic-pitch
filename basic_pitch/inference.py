@@ -189,6 +189,35 @@ DEFAULT_MINIMUM_MIDI_TEMPO = 120
 DEFAULT_SONIFICATION_SAMPLERATE = 44100
 DEFAULT_OVERLAPPING_FRAMES = 30
 DEFAULT_MIDI_VELOCITY_SCALE = 127
+DEFAULT_ENERGY_TOLERANCE = infer.ENERGY_TOLERANCE
+
+
+def estimate_tempo(audio: npt.NDArray[np.float32], sample_rate: int = AUDIO_SAMPLE_RATE) -> float:
+    """Estimate the musical tempo (BPM) of a mono audio signal.
+
+    Falls back to DEFAULT_MINIMUM_MIDI_TEMPO when the audio is silent or tempo
+    estimation yields an out-of-range value.
+    """
+    if audio.size == 0 or float(np.max(np.abs(audio))) < 1e-6:
+        return float(DEFAULT_MINIMUM_MIDI_TEMPO)
+    tempo, _ = librosa.beat.beat_track(y=audio.astype(np.float32), sr=sample_rate)
+    bpm = float(np.atleast_1d(tempo)[0])
+    if not np.isfinite(bpm) or bpm < 40.0 or bpm > 240.0:
+        return float(DEFAULT_MINIMUM_MIDI_TEMPO)
+    return round(bpm, 2)
+
+
+def get_audio_input_from_array(
+    audio_original: npt.NDArray[np.float32], overlap_len: int, hop_size: int
+) -> Iterable[Tuple[npt.NDArray[np.float32], Dict[str, float], int]]:
+    """Pad a mono waveform at AUDIO_SAMPLE_RATE and yield model-sized windows."""
+    assert overlap_len % 2 == 0, f"overlap_length must be even, got {overlap_len}"
+
+    audio_mono = np.asarray(audio_original, dtype=np.float32)
+    original_length = audio_mono.shape[0]
+    padded = np.concatenate([np.zeros((int(overlap_len / 2),), dtype=np.float32), audio_mono])
+    for window, window_time in window_audio_file(padded, hop_size):
+        yield np.expand_dims(window, axis=0), window_time, original_length
 
 
 def window_audio_file(
@@ -249,7 +278,7 @@ def unwrap_output(
     audio_original_length: int,
     n_overlapping_frames: int,
     hop_size: int,
-) -> np.array:
+) -> Optional[np.ndarray]:
     """Unwrap batched model predictions to a single matrix.
 
     Args:
@@ -279,11 +308,56 @@ def unwrap_output(
     return unwrapped_output[: int(n_expected_windows * n_frames_per_window), :]
 
 
+def run_inference_from_audio(
+    audio_mono: npt.NDArray[np.float32],
+    model_or_model_path: Union[Model, pathlib.Path, str],
+    debug_file: Optional[pathlib.Path] = None,
+) -> Dict[str, np.ndarray]:
+    """Run the model on an in-memory mono waveform at AUDIO_SAMPLE_RATE."""
+    if isinstance(model_or_model_path, Model):
+        model = model_or_model_path
+    else:
+        model = Model(model_or_model_path)
+
+    n_overlapping_frames = DEFAULT_OVERLAPPING_FRAMES
+    overlap_len = n_overlapping_frames * FFT_HOP
+    hop_size = AUDIO_N_SAMPLES - overlap_len
+
+    output: Dict[str, Any] = {"note": [], "onset": [], "contour": []}
+    audio_original_length = audio_mono.shape[0]
+    last_window: Optional[npt.NDArray[np.float32]] = None
+    for audio_windowed, _, audio_original_length in get_audio_input_from_array(audio_mono, overlap_len, hop_size):
+        last_window = audio_windowed
+        for k, v in model.predict(audio_windowed).items():
+            output[k].append(v)
+
+    unwrapped_output: Dict[str, np.ndarray] = {}
+    for k in output:
+        unwrapped = unwrap_output(np.concatenate(output[k]), audio_original_length, n_overlapping_frames, hop_size)
+        assert unwrapped is not None
+        unwrapped_output[k] = unwrapped
+
+    if debug_file and last_window is not None:
+        with open(debug_file, "w") as f:
+            json.dump(
+                {
+                    "audio_windowed": last_window.tolist(),
+                    "audio_original_length": audio_original_length,
+                    "hop_size_samples": hop_size,
+                    "overlap_length_samples": overlap_len,
+                    "unwrapped_output": {k: v.tolist() for k, v in unwrapped_output.items()},
+                },
+                f,
+            )
+
+    return unwrapped_output
+
+
 def run_inference(
     audio_path: Union[pathlib.Path, str],
     model_or_model_path: Union[Model, pathlib.Path, str],
     debug_file: Optional[pathlib.Path] = None,
-) -> Dict[str, np.array]:
+) -> Dict[str, np.ndarray]:
     """Run the model on the input audio path.
 
     Args:
@@ -294,40 +368,8 @@ def run_inference(
     Returns:
        A dictionary with the notes, onsets and contours from model inference.
     """
-    if isinstance(model_or_model_path, Model):
-        model = model_or_model_path
-    else:
-        model = Model(model_or_model_path)
-
-    # overlap 30 frames
-    n_overlapping_frames = DEFAULT_OVERLAPPING_FRAMES
-    overlap_len = n_overlapping_frames * FFT_HOP
-    hop_size = AUDIO_N_SAMPLES - overlap_len
-
-    output: Dict[str, Any] = {"note": [], "onset": [], "contour": []}
-    for audio_windowed, _, audio_original_length in get_audio_input(audio_path, overlap_len, hop_size):
-        for k, v in model.predict(audio_windowed).items():
-            output[k].append(v)
-
-    unwrapped_output = {
-        k: unwrap_output(np.concatenate(output[k]), audio_original_length, n_overlapping_frames, hop_size)
-        for k in output
-    }
-
-    if debug_file:
-        with open(debug_file, "w") as f:
-            json.dump(
-                {
-                    "audio_windowed": audio_windowed.numpy().tolist(),
-                    "audio_original_length": audio_original_length,
-                    "hop_size_samples": hop_size,
-                    "overlap_length_samples": overlap_len,
-                    "unwrapped_output": {k: v.tolist() for k, v in unwrapped_output.items()},
-                },
-                f,
-            )
-
-    return unwrapped_output
+    audio_original, _ = librosa.load(str(audio_path), sr=AUDIO_SAMPLE_RATE, mono=True)
+    return run_inference_from_audio(audio_original, model_or_model_path, debug_file=debug_file)
 
 
 class OutputExtensions(enum.Enum):
@@ -373,16 +415,18 @@ def build_output_path(
     audio_path: Union[pathlib.Path, str],
     output_directory: Union[pathlib.Path, str],
     output_type: OutputExtensions,
+    overwrite: bool = False,
 ) -> pathlib.Path:
-    """Create an output path and make sure it doesn't already exist.
+    """Create an output path and make sure it doesn't already exist unless overwrite is True.
 
     Args:
         audio_path: The original file path.
         output_directory: The directory we will output to.
         output_type: The type of output file we are creating.
+        overwrite: If True, allow overwriting an existing output file.
 
     Raises:
-        IOError: If the generated path already exists.
+        IOError: If the generated path already exists and overwrite is False.
 
     Returns:
         A new path in the output_directory with the stem audio_path and an extension
@@ -398,7 +442,7 @@ def build_output_path(
 
     generating_file_message(output_type.name)
 
-    if output_path.exists():
+    if output_path.exists() and not overwrite:
         raise IOError(
             f"  🚨 {str(output_path)} already exists and would be overwritten. Skipping output files for {audio_path}."
         )
@@ -407,7 +451,7 @@ def build_output_path(
 
 
 def save_note_events(
-    note_events: List[Tuple[float, float, int, float, Optional[List[int]]]],
+    note_events: Sequence[infer.NoteEvent],
     save_path: Union[pathlib.Path, str],
 ) -> None:
     """Save note events to file
@@ -422,14 +466,15 @@ def save_note_events(
         writer = csv.writer(fhandle, delimiter=",")
         writer.writerow(["start_time_s", "end_time_s", "pitch_midi", "velocity", "pitch_bend"])
         for start_time, end_time, note_number, amplitude, pitch_bend in note_events:
-            row = [start_time, end_time, note_number, int(np.round(DEFAULT_MIDI_VELOCITY_SCALE * amplitude))]
+            row: List[Any] = [start_time, end_time, note_number, int(np.round(DEFAULT_MIDI_VELOCITY_SCALE * amplitude))]
             if pitch_bend:
                 row.extend(pitch_bend)
             writer.writerow(row)
 
 
-def predict(
-    audio_path: Union[pathlib.Path, str],
+def predict_from_audio(
+    audio_mono: npt.NDArray[np.float32],
+    sample_rate: int = AUDIO_SAMPLE_RATE,
     model_or_model_path: Union[Model, pathlib.Path, str] = ICASSP_2022_MODEL_PATH,
     onset_threshold: float = DEFAULT_ONSET_THRESHOLD,
     frame_threshold: float = DEFAULT_FRAME_THRESHOLD,
@@ -440,44 +485,65 @@ def predict(
     melodia_trick: bool = True,
     debug_file: Optional[pathlib.Path] = None,
     midi_tempo: float = DEFAULT_MINIMUM_MIDI_TEMPO,
+    auto_tempo: bool = False,
+    energy_tolerance: int = DEFAULT_ENERGY_TOLERANCE,
+    rms_gate_db: Optional[float] = None,
+    use_audio_velocity: bool = False,
+    smooth_pitch_bends: bool = False,
+    pitch_bend_range_semitones: int = 2,
+    reset_pitch_bends: bool = False,
+    instrument_program: int = 4,
+    instrument_name: str = "",
+    monophonic: bool = False,
 ) -> Tuple[
-    Dict[str, np.array],
+    Dict[str, np.ndarray],
     pretty_midi.PrettyMIDI,
-    List[Tuple[float, float, int, float, Optional[List[int]]]],
+    List[infer.NoteEvent],
 ]:
-    """Run a single prediction.
+    """Run a single prediction on an in-memory mono waveform."""
+    audio_arr = np.asarray(audio_mono, dtype=np.float32)
+    if sample_rate != AUDIO_SAMPLE_RATE:
+        audio_arr = librosa.resample(audio_arr, orig_sr=sample_rate, target_sr=AUDIO_SAMPLE_RATE)
 
-    Args:
-        audio_path: File path for the audio to run inference on.
-        model_or_model_path: A loaded Model or path to a serialized model to load.
-        onset_threshold: Minimum energy required for an onset to be considered present.
-        frame_threshold: Minimum energy requirement for a frame to be considered present.
-        minimum_note_length: The minimum allowed note length in milliseconds.
-        minimum_freq: Minimum allowed output frequency, in Hz. If None, all frequencies are used.
-        maximum_freq: Maximum allowed output frequency, in Hz. If None, all frequencies are used.
-        multiple_pitch_bends: If True, allow overlapping notes in midi file to have pitch bends.
-        melodia_trick: Use the melodia post-processing step.
-        debug_file: An optional path to output debug data to. Useful for testing/verification.
-    Returns:
-        The model output, midi data and note events from a single prediction
-    """
+    resolved_tempo = estimate_tempo(audio_arr, AUDIO_SAMPLE_RATE) if auto_tempo else midi_tempo
 
     with no_tf_warnings():
-        print(f"Predicting MIDI for {audio_path}...")
-
-        model_output = run_inference(audio_path, model_or_model_path, debug_file)
+        model_output = run_inference_from_audio(audio_arr, model_or_model_path, debug_file)
+        decoded_output = (
+            infer.apply_rms_gate(model_output, audio_arr, rms_gate_db=rms_gate_db)
+            if rms_gate_db is not None
+            else model_output
+        )
         min_note_len = int(np.round(minimum_note_length / 1000 * (AUDIO_SAMPLE_RATE / FFT_HOP)))
         midi_data, note_events = infer.model_output_to_notes(
-            model_output,
+            decoded_output,
             onset_thresh=onset_threshold,
             frame_thresh=frame_threshold,
-            min_note_len=min_note_len,  # convert to frames
+            min_note_len=min_note_len,
             min_freq=minimum_frequency,
             max_freq=maximum_frequency,
             multiple_pitch_bends=multiple_pitch_bends,
             melodia_trick=melodia_trick,
-            midi_tempo=midi_tempo,
+            midi_tempo=resolved_tempo,
+            energy_tol=energy_tolerance,
+            smooth_pitch_bends=smooth_pitch_bends,
+            pitch_bend_range_semitones=pitch_bend_range_semitones,
+            reset_pitch_bends=reset_pitch_bends,
+            instrument_program=instrument_program,
+            instrument_name=instrument_name,
+            monophonic=monophonic,
         )
+        if use_audio_velocity and note_events:
+            note_events = infer.apply_audio_velocity(note_events, audio_arr, sample_rate=AUDIO_SAMPLE_RATE)
+            midi_data = infer.note_events_to_midi(
+                note_events,
+                multiple_pitch_bends=multiple_pitch_bends,
+                midi_tempo=resolved_tempo,
+                instrument_program=instrument_program,
+                instrument_name=instrument_name,
+                pitch_bend_range_semitones=pitch_bend_range_semitones,
+                reset_pitch_bends=reset_pitch_bends,
+            )
 
     if debug_file:
         with open(debug_file) as f:
@@ -495,7 +561,11 @@ def predict(
                             float(end_time),
                             int(pitch),
                             float(amplitude),
-                            [int(b) for b in pitch_bends] if pitch_bends else None,
+                            (
+                                [float(b) if isinstance(b, float) else int(b) for b in pitch_bends]
+                                if pitch_bends
+                                else None
+                            ),
                         )
                         for start_time, end_time, pitch, amplitude, pitch_bends in note_events
                     ],
@@ -504,6 +574,88 @@ def predict(
             )
 
     return model_output, midi_data, note_events
+
+
+def predict(
+    audio_path: Union[pathlib.Path, str],
+    model_or_model_path: Union[Model, pathlib.Path, str] = ICASSP_2022_MODEL_PATH,
+    onset_threshold: float = DEFAULT_ONSET_THRESHOLD,
+    frame_threshold: float = DEFAULT_FRAME_THRESHOLD,
+    minimum_note_length: float = DEFAULT_MINIMUM_NOTE_LENGTH_MS,
+    minimum_frequency: Optional[float] = None,
+    maximum_frequency: Optional[float] = None,
+    multiple_pitch_bends: bool = False,
+    melodia_trick: bool = True,
+    debug_file: Optional[pathlib.Path] = None,
+    midi_tempo: float = DEFAULT_MINIMUM_MIDI_TEMPO,
+    auto_tempo: bool = False,
+    energy_tolerance: int = DEFAULT_ENERGY_TOLERANCE,
+    rms_gate_db: Optional[float] = None,
+    use_audio_velocity: bool = False,
+    smooth_pitch_bends: bool = False,
+    pitch_bend_range_semitones: int = 2,
+    reset_pitch_bends: bool = False,
+    instrument_program: int = 4,
+    instrument_name: str = "",
+    monophonic: bool = False,
+) -> Tuple[
+    Dict[str, np.ndarray],
+    pretty_midi.PrettyMIDI,
+    List[infer.NoteEvent],
+]:
+    """Run a single prediction.
+
+    Args:
+        audio_path: File path for the audio to run inference on.
+        model_or_model_path: A loaded Model or path to a serialized model to load.
+        onset_threshold: Minimum energy required for an onset to be considered present.
+        frame_threshold: Minimum energy requirement for a frame to be considered present.
+        minimum_note_length: The minimum allowed note length in milliseconds.
+        minimum_frequency: Minimum allowed output frequency, in Hz. If None, all frequencies are used.
+        maximum_frequency: Maximum allowed output frequency, in Hz. If None, all frequencies are used.
+        multiple_pitch_bends: If True, allow overlapping notes in midi file to have pitch bends.
+        melodia_trick: Use the melodia post-processing step.
+        debug_file: An optional path to output debug data to. Useful for testing/verification.
+        midi_tempo: Initial tempo in BPM for the resulting MIDI file.
+        auto_tempo: If True, detect tempo automatically from audio instead of using midi_tempo.
+        energy_tolerance: Consecutive below-threshold frames bridged inside a note.
+        rms_gate_db: Optional relative RMS gate in dB below the 95th percentile to suppress quiet bleed.
+        use_audio_velocity: If True, modulate MIDI note velocities using local audio loudness.
+        smooth_pitch_bends: If True, apply sub-bin interpolation and smoothing to pitch bends.
+        pitch_bend_range_semitones: Pitch bend wheel range in semitones (default 2).
+        reset_pitch_bends: If True, emit a zero pitch-bend reset at the end of each bent note.
+        instrument_program: General MIDI program number (default 4, Electric Piano 1).
+        instrument_name: Track name for the MIDI instrument.
+        monophonic: If True, suppress harmonic ghosts and enforce monophonic note transitions.
+    Returns:
+        The model output, midi data and note events from a single prediction
+    """
+    print(f"Predicting MIDI for {audio_path}...")
+    audio_original, _ = librosa.load(str(audio_path), sr=AUDIO_SAMPLE_RATE, mono=True)
+    return predict_from_audio(
+        audio_original,
+        sample_rate=AUDIO_SAMPLE_RATE,
+        model_or_model_path=model_or_model_path,
+        onset_threshold=onset_threshold,
+        frame_threshold=frame_threshold,
+        minimum_note_length=minimum_note_length,
+        minimum_frequency=minimum_frequency,
+        maximum_frequency=maximum_frequency,
+        multiple_pitch_bends=multiple_pitch_bends,
+        melodia_trick=melodia_trick,
+        debug_file=debug_file,
+        midi_tempo=midi_tempo,
+        auto_tempo=auto_tempo,
+        energy_tolerance=energy_tolerance,
+        rms_gate_db=rms_gate_db,
+        use_audio_velocity=use_audio_velocity,
+        smooth_pitch_bends=smooth_pitch_bends,
+        pitch_bend_range_semitones=pitch_bend_range_semitones,
+        reset_pitch_bends=reset_pitch_bends,
+        instrument_program=instrument_program,
+        instrument_name=instrument_name,
+        monophonic=monophonic,
+    )
 
 
 def predict_and_save(
@@ -524,6 +676,14 @@ def predict_and_save(
     debug_file: Optional[pathlib.Path] = None,
     sonification_samplerate: int = DEFAULT_SONIFICATION_SAMPLERATE,
     midi_tempo: float = DEFAULT_MINIMUM_MIDI_TEMPO,
+    auto_tempo: bool = False,
+    energy_tolerance: int = DEFAULT_ENERGY_TOLERANCE,
+    rms_gate_db: Optional[float] = None,
+    use_audio_velocity: bool = False,
+    smooth_pitch_bends: bool = False,
+    pitch_bend_range_semitones: int = 2,
+    reset_pitch_bends: bool = False,
+    overwrite: bool = False,
 ) -> None:
     """Make a prediction and save the results to file.
 
@@ -538,12 +698,21 @@ def predict_and_save(
         onset_threshold: Minimum energy required for an onset to be considered present.
         frame_threshold: Minimum energy requirement for a frame to be considered present.
         minimum_note_length: The minimum allowed note length in milliseconds.
-        minimum_freq: Minimum allowed output frequency, in Hz. If None, all frequencies are used.
-        maximum_freq: Maximum allowed output frequency, in Hz. If None, all frequencies are used.
+        minimum_frequency: Minimum allowed output frequency, in Hz. If None, all frequencies are used.
+        maximum_frequency: Maximum allowed output frequency, in Hz. If None, all frequencies are used.
         multiple_pitch_bends: If True, allow overlapping notes in midi file to have pitch bends.
         melodia_trick: Use the melodia post-processing step.
         debug_file: An optional path to output debug data to. Useful for testing/verification.
         sonification_samplerate: Sample rate for rendering audio from MIDI.
+        midi_tempo: Initial tempo in BPM.
+        auto_tempo: Detect tempo automatically from audio.
+        energy_tolerance: Consecutive below-threshold frames bridged inside a note.
+        rms_gate_db: Optional relative RMS gate in dB.
+        use_audio_velocity: Modulate MIDI note velocity using local audio loudness.
+        smooth_pitch_bends: Apply sub-bin interpolation and smoothing to pitch bends.
+        pitch_bend_range_semitones: Pitch wheel range in semitones.
+        reset_pitch_bends: Emit zero pitch-bend reset at the end of bent notes.
+        overwrite: Allow overwriting existing output files.
     """
     for audio_path in audio_path_list:
         print("")
@@ -560,12 +729,21 @@ def predict_and_save(
                 melodia_trick,
                 debug_file,
                 midi_tempo,
+                auto_tempo=auto_tempo,
+                energy_tolerance=energy_tolerance,
+                rms_gate_db=rms_gate_db,
+                use_audio_velocity=use_audio_velocity,
+                smooth_pitch_bends=smooth_pitch_bends,
+                pitch_bend_range_semitones=pitch_bend_range_semitones,
+                reset_pitch_bends=reset_pitch_bends,
             )
 
             if save_model_outputs:
-                model_output_path = build_output_path(audio_path, output_directory, OutputExtensions.MODEL_OUTPUT_NPZ)
+                model_output_path = build_output_path(
+                    audio_path, output_directory, OutputExtensions.MODEL_OUTPUT_NPZ, overwrite=overwrite
+                )
                 try:
-                    np.savez(model_output_path, basic_pitch_model_output=model_output)
+                    np.savez(model_output_path, basic_pitch_model_output=np.array(model_output, dtype=object))
                     file_saved_confirmation(OutputExtensions.MODEL_OUTPUT_NPZ.name, model_output_path)
                 except Exception as e:
                     failed_to_save(OutputExtensions.MODEL_OUTPUT_NPZ.name, model_output_path)
@@ -573,7 +751,9 @@ def predict_and_save(
 
             if save_midi:
                 try:
-                    midi_path = build_output_path(audio_path, output_directory, OutputExtensions.MIDI)
+                    midi_path = build_output_path(
+                        audio_path, output_directory, OutputExtensions.MIDI, overwrite=overwrite
+                    )
                 except IOError as e:
                     raise e
                 try:
@@ -584,7 +764,9 @@ def predict_and_save(
                     raise e
 
             if sonify_midi:
-                midi_sonify_path = build_output_path(audio_path, output_directory, OutputExtensions.MIDI_SONIFICATION)
+                midi_sonify_path = build_output_path(
+                    audio_path, output_directory, OutputExtensions.MIDI_SONIFICATION, overwrite=overwrite
+                )
                 try:
                     infer.sonify_midi(midi_data, midi_sonify_path, sr=sonification_samplerate)
                     file_saved_confirmation(OutputExtensions.MIDI_SONIFICATION.name, midi_sonify_path)
@@ -593,7 +775,9 @@ def predict_and_save(
                     raise e
 
             if save_notes:
-                note_events_path = build_output_path(audio_path, output_directory, OutputExtensions.NOTE_EVENTS)
+                note_events_path = build_output_path(
+                    audio_path, output_directory, OutputExtensions.NOTE_EVENTS, overwrite=overwrite
+                )
                 try:
                     save_note_events(note_events, note_events_path)
                     file_saved_confirmation(OutputExtensions.NOTE_EVENTS.name, note_events_path)

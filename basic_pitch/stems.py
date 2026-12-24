@@ -1,0 +1,514 @@
+#!/usr/bin/env python
+# encoding: utf-8
+#
+# Copyright 2022 Spotify AB
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Demucs stem separation and multi-track MIDI transcription pipeline."""
+
+from dataclasses import dataclass
+import os
+import pathlib
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+import librosa
+import numpy as np
+import numpy.typing as npt
+import pretty_midi
+
+from basic_pitch import ICASSP_2022_MODEL_PATH
+from basic_pitch.commandline_printing import (
+    failed_to_save,
+    file_saved_confirmation,
+)
+from basic_pitch.constants import AUDIO_SAMPLE_RATE
+from basic_pitch.drums import DrumTranscriptionConfig, transcribe_drums_audio
+from basic_pitch.inference import (
+    DEFAULT_MINIMUM_MIDI_TEMPO,
+    DEFAULT_SONIFICATION_SAMPLERATE,
+    Model,
+    OutputExtensions,
+    build_output_path,
+    estimate_tempo,
+    predict_from_audio,
+    save_note_events,
+)
+import basic_pitch.note_creation as infer
+
+DEFAULT_DEMUCS_MODEL = "htdemucs"
+STEM_TRACK_ORDER = ("vocals", "other", "guitar", "piano", "bass", "drums")
+
+
+@dataclass(frozen=True)
+class StemProfile:
+    """Per-stem transcription configuration and General MIDI instrument mapping."""
+
+    name: str
+    instrument_name: str
+    instrument_program: int
+    onset_threshold: float
+    frame_threshold: float
+    minimum_note_length_ms: float
+    energy_tolerance: int
+    minimum_frequency: Optional[float]
+    maximum_frequency: Optional[float]
+    rms_gate_db: Optional[float] = -30.0
+    monophonic: bool = False
+    smooth_pitch_bends: bool = True
+    reset_pitch_bends: bool = True
+    use_audio_velocity: bool = True
+    pitch_bend_range_semitones: int = 2
+
+
+DEFAULT_STEM_PROFILES: Dict[str, StemProfile] = {
+    "vocals": StemProfile(
+        name="vocals",
+        instrument_name="Vocals",
+        instrument_program=53,  # Voice Oohs
+        onset_threshold=0.40,
+        frame_threshold=0.24,
+        minimum_note_length_ms=55.0,
+        energy_tolerance=5,
+        minimum_frequency=75.0,
+        maximum_frequency=2400.0,
+        rms_gate_db=-28.0,
+        monophonic=True,
+        smooth_pitch_bends=True,
+        reset_pitch_bends=True,
+        use_audio_velocity=True,
+    ),
+    "bass": StemProfile(
+        name="bass",
+        instrument_name="Bass",
+        instrument_program=38,  # Synth Bass 1
+        onset_threshold=0.36,
+        frame_threshold=0.22,
+        minimum_note_length_ms=55.0,
+        energy_tolerance=5,
+        minimum_frequency=28.0,
+        maximum_frequency=350.0,
+        rms_gate_db=-28.0,
+        monophonic=True,
+        smooth_pitch_bends=True,
+        reset_pitch_bends=True,
+        use_audio_velocity=True,
+    ),
+    "other": StemProfile(
+        name="other",
+        instrument_name="Other",
+        instrument_program=4,  # Electric Piano 1
+        onset_threshold=0.40,
+        frame_threshold=0.25,
+        minimum_note_length_ms=50.0,
+        energy_tolerance=4,
+        minimum_frequency=65.0,
+        maximum_frequency=3600.0,
+        rms_gate_db=-28.0,
+        monophonic=False,
+        smooth_pitch_bends=True,
+        reset_pitch_bends=True,
+        use_audio_velocity=True,
+    ),
+    "guitar": StemProfile(
+        name="guitar",
+        instrument_name="Guitar",
+        instrument_program=25,  # Acoustic Guitar (steel)
+        onset_threshold=0.40,
+        frame_threshold=0.24,
+        minimum_note_length_ms=55.0,
+        energy_tolerance=6,
+        minimum_frequency=75.0,
+        maximum_frequency=2600.0,
+        rms_gate_db=-30.0,
+        monophonic=False,
+        smooth_pitch_bends=True,
+        reset_pitch_bends=True,
+        use_audio_velocity=True,
+    ),
+    "piano": StemProfile(
+        name="piano",
+        instrument_name="Piano",
+        instrument_program=0,  # Acoustic Grand Piano
+        onset_threshold=0.42,
+        frame_threshold=0.25,
+        minimum_note_length_ms=60.0,
+        energy_tolerance=6,
+        minimum_frequency=27.5,
+        maximum_frequency=4200.0,
+        rms_gate_db=-32.0,
+        monophonic=False,
+        smooth_pitch_bends=False,
+        reset_pitch_bends=True,
+        use_audio_velocity=True,
+    ),
+}
+
+
+@dataclass
+class StemTranscriptionResult:
+    """Transcription result for a single separated stem."""
+
+    stem_name: str
+    instrument: pretty_midi.Instrument
+    note_events: List[infer.NoteEvent]
+    model_output: Optional[Dict[str, np.ndarray]] = None
+
+
+def resolve_demucs_device(requested_device: str = "auto") -> str:
+    """Choose the best available PyTorch compute device for Demucs."""
+    if requested_device != "auto":
+        return requested_device
+    try:
+        import torch
+    except ImportError:
+        return "cpu"
+
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def separate_stems(
+    audio_path: Union[pathlib.Path, str],
+    demucs_model_name: str = DEFAULT_DEMUCS_MODEL,
+    device: str = "auto",
+    save_stems_dir: Optional[Union[pathlib.Path, str]] = None,
+) -> Tuple[Dict[str, npt.NDArray[np.float32]], int]:
+    """Separate an audio file into mono stem waveforms using Demucs.
+
+    Args:
+        audio_path: Input audio file path (mp3, wav, webm, flac, etc.).
+        demucs_model_name: Pretrained Demucs model identifier (e.g. ``htdemucs``, ``htdemucs_6s``).
+        device: Torch device (``auto``, ``mps``, ``cuda``, or ``cpu``).
+        save_stems_dir: Optional directory where stereo stem WAVs will be saved.
+
+    Returns:
+        Tuple of ``(stems_mono_dict, sample_rate)`` where each value is a 1-D float32 numpy array.
+    """
+    try:
+        import torch
+        from demucs.apply import apply_model
+        from demucs.pretrained import get_model
+    except ImportError as exc:
+        raise ImportError(
+            "Demucs is required for stem separation. Install it with: pip install 'basic-pitch[stems]'"
+        ) from exc
+
+    resolved_device = resolve_demucs_device(device)
+    print(f"Separating stems with Demucs ({demucs_model_name}) on {resolved_device}...")
+    demucs_model = get_model(demucs_model_name)
+    demucs_model.to(resolved_device)
+    demucs_model.eval()
+    target_sr = int(demucs_model.samplerate)
+    audio_channels = int(demucs_model.audio_channels)
+
+    wav_np, _ = librosa.load(str(audio_path), sr=target_sr, mono=False)
+    if wav_np.ndim == 1:
+        wav_np = np.stack([wav_np] * audio_channels, axis=0)
+    elif wav_np.shape[0] == 1 and audio_channels == 2:
+        wav_np = np.concatenate([wav_np, wav_np], axis=0)
+    elif wav_np.shape[0] > audio_channels:
+        wav_np = wav_np[:audio_channels, :]
+
+    wav_tensor = torch.from_numpy(np.ascontiguousarray(wav_np, dtype=np.float32))
+    ref = wav_tensor.mean(dim=0)
+    ref_mean = ref.mean()
+    ref_std = ref.std()
+    normalized = (wav_tensor - ref_mean) / (ref_std + 1e-8)
+
+    with torch.no_grad():
+        sources = apply_model(
+            demucs_model,
+            normalized.unsqueeze(0),
+            device=resolved_device,
+            split=True,
+            overlap=0.25,
+            progress=True,
+        )[0]
+    sources = sources * (ref_std + 1e-8) + ref_mean
+    sources_np = sources.cpu().numpy()
+
+    stems_mono: Dict[str, npt.NDArray[np.float32]] = {}
+    out_dir: Optional[pathlib.Path] = None
+    if save_stems_dir is not None:
+        import soundfile as sf
+
+        basename, _ = os.path.splitext(os.path.basename(str(audio_path)))
+        out_dir = pathlib.Path(save_stems_dir) / f"{basename}_stems"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for source_name, stereo_stem in zip(demucs_model.sources, sources_np):
+            sf.write(str(out_dir / f"{source_name}.wav"), stereo_stem.T, target_sr)
+
+    for source_name, stereo_stem in zip(demucs_model.sources, sources_np):
+        stems_mono[str(source_name)] = np.mean(stereo_stem, axis=0).astype(np.float32)
+
+    return stems_mono, target_sr
+
+
+def load_stems_from_dir(
+    stems_dir: Union[pathlib.Path, str],
+    sample_rate: int = AUDIO_SAMPLE_RATE,
+) -> Tuple[Dict[str, npt.NDArray[np.float32]], int]:
+    """Load pre-separated WAV stems (vocals.wav, bass.wav, other.wav, drums.wav, ...) from disk."""
+    directory = pathlib.Path(stems_dir)
+    if not directory.is_dir():
+        raise ValueError(f"Stems directory does not exist: {directory}")
+
+    stems: Dict[str, npt.NDArray[np.float32]] = {}
+    for wav_path in sorted(directory.glob("*.wav")):
+        stem_name = wav_path.stem.lower()
+        audio, _ = librosa.load(str(wav_path), sr=sample_rate, mono=True)
+        stems[stem_name] = audio.astype(np.float32)
+
+    if not stems:
+        raise ValueError(f"No .wav stem files found in {directory}")
+    return stems, sample_rate
+
+
+def merge_stem_instruments(
+    stem_results: Sequence[StemTranscriptionResult],
+    midi_tempo: float,
+    include_empty: bool = False,
+) -> pretty_midi.PrettyMIDI:
+    """Combine per-stem PrettyMIDI instruments into a single multi-track Format 1 MIDI."""
+    merged = pretty_midi.PrettyMIDI(initial_tempo=midi_tempo)
+    order_index = {name: i for i, name in enumerate(STEM_TRACK_ORDER)}
+    ordered = sorted(stem_results, key=lambda r: (order_index.get(r.stem_name, 99), r.stem_name))
+    for result in ordered:
+        if include_empty or len(result.instrument.notes) > 0:
+            merged.instruments.append(result.instrument)
+    return merged
+
+
+def predict_multitrack(
+    audio_path: Union[pathlib.Path, str],
+    model_or_model_path: Union[Model, pathlib.Path, str] = ICASSP_2022_MODEL_PATH,
+    demucs_model: str = DEFAULT_DEMUCS_MODEL,
+    demucs_device: str = "auto",
+    stems_dir: Optional[Union[pathlib.Path, str]] = None,
+    save_stems_dir: Optional[Union[pathlib.Path, str]] = None,
+    include_drums: bool = True,
+    drum_config: DrumTranscriptionConfig = DrumTranscriptionConfig(),
+    stem_profiles: Optional[Mapping[str, StemProfile]] = None,
+    midi_tempo: Optional[float] = None,
+    auto_tempo: bool = True,
+    melodia_trick: bool = True,
+    pitch_bend_range_semitones: int = 2,
+) -> Tuple[Dict[str, StemTranscriptionResult], pretty_midi.PrettyMIDI]:
+    """Separate an audio mix into stems and transcribe them into a multi-track MIDI.
+
+    Args:
+        audio_path: Source audio file path.
+        model_or_model_path: Loaded Basic Pitch Model or path to serialized model.
+        demucs_model: Demucs model name when separating stems.
+        demucs_device: Compute device for Demucs (``auto``, ``mps``, ``cuda``, ``cpu``).
+        stems_dir: Optional existing directory of pre-separated ``<stem>.wav`` files to reuse.
+        save_stems_dir: Optional directory where Demucs stem WAVs will be saved.
+        include_drums: If True, transcribe the ``drums`` stem onto GM Channel 10.
+        drum_config: Multi-band drum detector configuration.
+        stem_profiles: Optional mapping overriding default per-stem Basic Pitch profiles.
+        midi_tempo: Explicit tempo in BPM. Ignored if ``auto_tempo=True`` and ``midi_tempo is None``.
+        auto_tempo: Detect BPM automatically from the full mix when ``midi_tempo is None``.
+        melodia_trick: Whether to apply the melodia trick during melodic stem decoding.
+        pitch_bend_range_semitones: Pitch wheel range in semitones for melodic stems.
+
+    Returns:
+        Tuple of ``(results_by_stem, merged_multitrack_midi)``.
+    """
+    model = model_or_model_path if isinstance(model_or_model_path, Model) else Model(model_or_model_path)
+
+    if midi_tempo is not None:
+        resolved_tempo = float(midi_tempo)
+    elif auto_tempo:
+        mix_audio, _ = librosa.load(str(audio_path), sr=AUDIO_SAMPLE_RATE, mono=True)
+        resolved_tempo = estimate_tempo(mix_audio, AUDIO_SAMPLE_RATE)
+        print(f"Detected tempo: {resolved_tempo:.1f} BPM")
+    else:
+        resolved_tempo = float(DEFAULT_MINIMUM_MIDI_TEMPO)
+
+    if stems_dir is not None:
+        stems_audio, stems_sr = load_stems_from_dir(stems_dir)
+    else:
+        stems_audio, stems_sr = separate_stems(
+            audio_path,
+            demucs_model_name=demucs_model,
+            device=demucs_device,
+            save_stems_dir=save_stems_dir,
+        )
+
+    profiles: Dict[str, StemProfile] = dict(DEFAULT_STEM_PROFILES)
+    if stem_profiles:
+        profiles.update(stem_profiles)
+
+    results: Dict[str, StemTranscriptionResult] = {}
+    for stem_name, stem_wave in stems_audio.items():
+        if stem_name == "drums":
+            if not include_drums:
+                continue
+            print("Transcribing drums stem (GM Channel 10)...")
+            drum_inst = transcribe_drums_audio(stem_wave, sample_rate=stems_sr, config=drum_config)
+            drum_events: List[infer.NoteEvent] = [
+                (n.start, n.end, n.pitch, n.velocity / 127.0, None) for n in drum_inst.notes
+            ]
+            results["drums"] = StemTranscriptionResult(
+                stem_name="drums",
+                instrument=drum_inst,
+                note_events=drum_events,
+                model_output=None,
+            )
+            continue
+
+        profile = profiles.get(
+            stem_name,
+            StemProfile(
+                name=stem_name,
+                instrument_name=stem_name.capitalize(),
+                instrument_program=4,
+                onset_threshold=0.40,
+                frame_threshold=0.25,
+                minimum_note_length_ms=55.0,
+                energy_tolerance=5,
+                minimum_frequency=None,
+                maximum_frequency=None,
+            ),
+        )
+        print(f"Transcribing {stem_name} stem ({profile.instrument_name})...")
+        model_output, stem_midi, note_events = predict_from_audio(
+            stem_wave,
+            sample_rate=stems_sr,
+            model_or_model_path=model,
+            onset_threshold=profile.onset_threshold,
+            frame_threshold=profile.frame_threshold,
+            minimum_note_length=profile.minimum_note_length_ms,
+            minimum_frequency=profile.minimum_frequency,
+            maximum_frequency=profile.maximum_frequency,
+            multiple_pitch_bends=False,
+            melodia_trick=melodia_trick,
+            midi_tempo=resolved_tempo,
+            auto_tempo=False,
+            energy_tolerance=profile.energy_tolerance,
+            rms_gate_db=profile.rms_gate_db,
+            use_audio_velocity=profile.use_audio_velocity,
+            smooth_pitch_bends=profile.smooth_pitch_bends,
+            pitch_bend_range_semitones=pitch_bend_range_semitones,
+            reset_pitch_bends=profile.reset_pitch_bends,
+            instrument_program=profile.instrument_program,
+            instrument_name=profile.instrument_name,
+            monophonic=profile.monophonic,
+        )
+        inst = (
+            stem_midi.instruments[0]
+            if stem_midi.instruments
+            else pretty_midi.Instrument(program=profile.instrument_program, name=profile.instrument_name)
+        )
+        results[stem_name] = StemTranscriptionResult(
+            stem_name=stem_name,
+            instrument=inst,
+            note_events=note_events,
+            model_output=model_output,
+        )
+
+    merged_midi = merge_stem_instruments(list(results.values()), midi_tempo=resolved_tempo)
+    return results, merged_midi
+
+
+def predict_multitrack_and_save(
+    audio_path_list: Sequence[Union[pathlib.Path, str]],
+    output_directory: Union[pathlib.Path, str],
+    save_midi: bool,
+    sonify_midi: bool,
+    save_notes: bool,
+    model_or_model_path: Union[Model, str, pathlib.Path],
+    demucs_model: str = DEFAULT_DEMUCS_MODEL,
+    demucs_device: str = "auto",
+    stems_dir: Optional[Union[pathlib.Path, str]] = None,
+    save_stems: bool = False,
+    save_stem_midis: bool = False,
+    include_drums: bool = True,
+    midi_tempo: Optional[float] = None,
+    auto_tempo: bool = True,
+    melodia_trick: bool = True,
+    sonification_samplerate: int = DEFAULT_SONIFICATION_SAMPLERATE,
+    pitch_bend_range_semitones: int = 2,
+    overwrite: bool = False,
+) -> None:
+    """Run multi-track stem transcription for each input audio file and save outputs."""
+    out_dir = pathlib.Path(output_directory)
+    model = model_or_model_path if isinstance(model_or_model_path, Model) else Model(model_or_model_path)
+
+    for audio_path in audio_path_list:
+        print("")
+        basename, _ = os.path.splitext(os.path.basename(str(audio_path)))
+        stem_results, merged_midi = predict_multitrack(
+            pathlib.Path(audio_path),
+            model_or_model_path=model,
+            demucs_model=demucs_model,
+            demucs_device=demucs_device,
+            stems_dir=stems_dir,
+            save_stems_dir=out_dir if save_stems else None,
+            include_drums=include_drums,
+            midi_tempo=midi_tempo,
+            auto_tempo=auto_tempo,
+            melodia_trick=melodia_trick,
+            pitch_bend_range_semitones=pitch_bend_range_semitones,
+        )
+
+        if save_midi:
+            midi_path = build_output_path(audio_path, out_dir, OutputExtensions.MIDI, overwrite=overwrite)
+            try:
+                merged_midi.write(str(midi_path))
+                file_saved_confirmation(OutputExtensions.MIDI.name, midi_path)
+            except Exception as e:
+                failed_to_save(OutputExtensions.MIDI.name, midi_path)
+                raise e
+
+        if save_stem_midis:
+            _, tempi = merged_midi.get_tempo_changes()
+            resolved_tempo = float(tempi[0]) if tempi.size > 0 else float(DEFAULT_MINIMUM_MIDI_TEMPO)
+            for stem_name, result in stem_results.items():
+                if not result.instrument.notes:
+                    continue
+                stem_midi_path = out_dir / f"{basename}_{stem_name}_basic_pitch.mid"
+                if stem_midi_path.exists() and not overwrite:
+                    raise IOError(f"  🚨 {stem_midi_path} already exists and would be overwritten.")
+                single_midi = pretty_midi.PrettyMIDI(initial_tempo=resolved_tempo)
+                single_midi.instruments.append(result.instrument)
+                single_midi.write(str(stem_midi_path))
+                file_saved_confirmation(OutputExtensions.MIDI.name, stem_midi_path)
+
+        if sonify_midi:
+            midi_sonify_path = build_output_path(
+                audio_path, out_dir, OutputExtensions.MIDI_SONIFICATION, overwrite=overwrite
+            )
+            try:
+                infer.sonify_midi(merged_midi, midi_sonify_path, sr=sonification_samplerate)
+                file_saved_confirmation(OutputExtensions.MIDI_SONIFICATION.name, midi_sonify_path)
+            except Exception as e:
+                failed_to_save(OutputExtensions.MIDI_SONIFICATION.name, midi_sonify_path)
+                raise e
+
+        if save_notes:
+            all_events: List[infer.NoteEvent] = []
+            for result in stem_results.values():
+                all_events.extend(result.note_events)
+            all_events.sort(key=lambda e: (e[0], e[2]))
+            note_events_path = build_output_path(audio_path, out_dir, OutputExtensions.NOTE_EVENTS, overwrite=overwrite)
+            try:
+                save_note_events(all_events, note_events_path)
+                file_saved_confirmation(OutputExtensions.NOTE_EVENTS.name, note_events_path)
+            except Exception as e:
+                failed_to_save(OutputExtensions.NOTE_EVENTS.name, note_events_path)
+                raise e

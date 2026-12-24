@@ -24,7 +24,6 @@ dependencies = [
 	"numpy>=1.18",
 	"onnxruntime; platform_system == 'Windows' and python_version < '3.11'",
 	"pretty_midi>=0.2.9",
-	"resampy>=0.2.2,<0.4.3",
 	"scikit-learn",
 	"scipy>=1.4.1",
 	"tensorflow>=2.4.1,<2.15.1; platform_system != 'Darwin' and python_version >= '3.11'",
@@ -73,6 +72,8 @@ tf = [
 ]
 coreml = ["coremltools"] 
 onnx = ["onnxruntime"]
+stems = ["demucs>=4.0.0", "soundfile>=0.12.0"]
+multitrack = ["basic_pitch[onnx,stems]"]
 docs = ["mkdocs>=1.0.4"]
 dev = [
 	"basic_pitch[data,test,tf,coreml,onnx,docs]",
