@@ -6,12 +6,191 @@
 ![PyPI - Python Version](https://img.shields.io/pypi/pyversions/basic-pitch)
 ![Supported Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-green)
 
+> [!NOTE]
+> **Fork notice (`mherod/basic-pitch`):** This repository is a fork of [spotify/basic-pitch](https://github.com/spotify/basic-pitch) that adds **Demucs stem separation for multi-track MIDI**, **GM Channel 10 drum transcription**, **relative RMS noise gating**, **audio-driven velocity**, **smoothed pitch bends with RPN range & zero-reset**, **auto-tempo**, and **Python 3.11+ / `setuptools>=81` compatibility** (removing `resampy`/`pkg_resources`). These features are **fork-only** and are not in the upstream PyPI `basic-pitch` release — see [Fork Enhancements](#fork-enhancements) below.
+
 
 Basic Pitch is a Python library for Automatic Music Transcription (AMT), using lightweight neural network developed by [Spotify's Audio Intelligence Lab](https://research.atspotify.com/audio-intelligence/). It's small, easy-to-use, `pip install`-able and `npm install`-able via its [sibling repo](https://github.com/spotify/basic-pitch-ts).
 
 Basic Pitch may be simple, but it's is far from "basic"! `basic-pitch` is efficient and easy to use, and its multipitch support, its ability to generalize across instruments, and its note accuracy competes with much larger and more resource-hungry AMT systems.
 
 Provide a compatible audio file and basic-pitch will generate a MIDI file, complete with pitch bends. Basic pitch is instrument-agnostic and supports polyphonic instruments, so you can freely enjoy transcription of all your favorite music, no matter what instrument is used.  Basic pitch works best on one instrument at a time.
+
+## Fork Enhancements
+
+> **Scope:** Everything in this section is **new functionality added in this fork (`mherod/basic-pitch`)** on branch `feat/multitrack-stems`. Upstream `basic-pitch` documentation begins at [Research Paper](#research-paper) below, and default single-track `predict()` behavior remains backwards-compatible with upstream tests.
+
+Upstream Basic Pitch transcribes a mono mix onto a single `Electric Piano 1` track, which works best for solo instruments. On full commercial or percussion-heavy mixes, loud drums mask quieter bass/melody lines, `NormalizedLog` window normalization amplifies silent-section bleed, and overlapping parts cause `drop_overlapping_pitch_bends()` to strip pitch bends from leads and vocals.
+
+This fork adds an end-to-end **multi-track stem pipeline** plus standalone post-processing upgrades:
+
+```mermaid
+flowchart LR
+    Mix["Full Mix Audio (mp3, wav, flac, webm)"] --> Demucs["Demucs Stem Separation (htdemucs / htdemucs_6s)"]
+    Demucs --> Melodic["Melodic Stems (Vocals, Bass, Other)"]
+    Demucs --> Drums["Drums Stem"]
+    Melodic --> BP["Basic Pitch + RMS Gate + Audio Velocity + Smooth Pitch Bends"]
+    Drums --> DrumDet["Multi-Band Drum Onset Detector (Kick, Snare/Clap, Hi-Hat)"]
+    BP --> Merge["Format 1 Multi-Track MIDI (Auto BPM + Named GM Tracks)"]
+    DrumDet --> Merge
+```
+
+- **Demucs multi-track stem pipeline** ([basic_pitch/stems.py](basic_pitch/stems.py)): Splits full mixes in-process with Demucs (`htdemucs` by default; auto-selects Apple Silicon `mps`, `cuda`, or `cpu`), transcribes each melodic stem with tailored frequency bounds and thresholds, and merges them into a single named Standard MIDI Format 1 file with independent channels and GM instruments.
+- **Multi-band GM drum transcription** ([basic_pitch/drums.py](basic_pitch/drums.py)): Transcribes isolated drum stems onto GM Channel 10 (`is_drum=True`) using log-spectral flux across kick (`36`), snare/hand clap (`38`/`39`), and closed/open hi-hat (`42`/`46`) bands with kick-bleed suppression.
+- **Relative RMS noise gate** (`apply_rms_gate` in [basic_pitch/note_creation.py](basic_pitch/note_creation.py)): Suppresses activations where frame RMS drops below a configurable dB floor relative to the track's 95th-percentile RMS, eliminating `NormalizedLog` hallucinations on silent stem windows.
+- **Articulation, dynamics, and pitch-bend upgrades** ([basic_pitch/note_creation.py](basic_pitch/note_creation.py), [basic_pitch/inference.py](basic_pitch/inference.py)):
+  - Configurable `energy_tolerance` (`--energy-tolerance`) so fast staccato 16th-note passages aren't smeared together.
+  - Audio-energy velocity scaling (`--audio-velocity`) so MIDI velocities follow real musical dynamics.
+  - Monophonic cleanup (`filter_monophonic_notes`) for `vocals` and `bass` stems to drop simultaneous octave/fifth harmonic ghosts and preserve pitch bends without overlaps.
+  - Parabolic sub-bin pitch-bend interpolation + temporal smoothing (`--smooth-pitch-bends`), zero pitch-bend reset at note end, and configurable `--pitch-bend-range` (emits standard MIDI RPN `0,0` Pitch Bend Sensitivity when `!= 2`).
+  - Automatic BPM detection (`--auto-tempo` via `librosa.beat.beat_track`) and safe zero-division handling in `get_infered_onsets`.
+- **Modern Python compatibility** ([pyproject.toml](pyproject.toml)): Removed the `resampy` dependency (replaced with `librosa.resample` in `sonify_salience`), fixing `ModuleNotFoundError: No module named 'pkg_resources'` under `setuptools>=81`.
+
+### Fork Installation
+
+These features are not in the published PyPI `basic-pitch` release. Install from a local checkout of this fork using the `[multitrack]` extra (ONNX runtime + Demucs + `soundfile`) or `[stems]` alongside your preferred runtime:
+
+```bash
+# Editable install with ONNX runtime and Demucs stem separation
+pip install -e ".[multitrack]"
+
+# Or run directly without a permanent environment via uv (Python 3.11)
+uv run --no-project --python 3.11 \
+  --with-editable ".[multitrack]" \
+  basic-pitch --help
+```
+
+To use only the single-track post-processing improvements without installing Demucs/PyTorch:
+
+```bash
+pip install -e ".[onnx]"
+```
+
+### Multi-Track CLI Quickstart (Fork)
+
+Separate a full mix into stems and write a Format 1 multi-track MIDI (with auto-detected tempo and GM drum track):
+
+```bash
+basic-pitch --model-serialization onnx --separate-stems --overwrite \
+  /path/to/output_dir /path/to/song.mp3
+```
+
+Typical console output:
+
+```text
+Detected tempo: 136.0 BPM
+Separating stems with Demucs (htdemucs) on mps...
+Transcribing drums stem (GM Channel 10)...
+Transcribing bass stem (Bass)...
+Transcribing other stem (Other)...
+Transcribing vocals stem (Vocals)...
+
+  Creating midi...
+  💅 Saved to /path/to/output_dir/song_basic_pitch.mid
+```
+
+Useful workflow variations:
+
+```bash
+# Save separated stem WAVs and individual per-stem MIDIs alongside the merged multi-track MIDI
+basic-pitch --model-serialization onnx --separate-stems --save-stems --save-stem-midis --overwrite \
+  /path/to/output_dir /path/to/song.mp3
+
+# Reuse previously separated <stem>.wav files (skips Demucs for fast re-transcription)
+basic-pitch --model-serialization onnx --stems-dir /path/to/song_stems --overwrite \
+  /path/to/output_dir /path/to/song.mp3
+
+# Single-track mode with fork post-processing improvements (no Demucs required)
+basic-pitch --model-serialization onnx --auto-tempo --rms-gate-db -30 \
+  --energy-tolerance 5 --audio-velocity --smooth-pitch-bends --overwrite \
+  /path/to/output_dir /path/to/solo_instrument.wav
+```
+
+### Detecting Particular Sounds (Fork, Experimental)
+
+Basic Pitch finds notes but cannot tell what made them, so an airhorn is normally written as false notes on the vocal or "other" track. `--detect-sound airhorn` finds airhorns, gives them their own `Airhorn` track, and removes the false notes they caused on the `Vocals` track:
+
+```bash
+basic-pitch --model-serialization onnx --separate-stems --detect-sound airhorn --save-note-events --overwrite \
+  /path/to/output_dir /path/to/song.mp3
+```
+
+With `--save-note-events`, the start, end and confidence of each sound are also saved to `<name>_sound_events.csv`. Detection ([basic_pitch/sound_events.py](basic_pitch/sound_events.py)) runs a pretrained [YAMNet](https://huggingface.co/audiomagic/yamnet-onnx) model over the full mix. The 16 MB model is downloaded and checksum-verified on first use, and needs `onnxruntime` (included in `[multitrack]`).
+
+MIDI has no airhorn instrument, so the track imitates one: short brass hits in octaves that start high, slide down quickly and then stop dead. The instrument is Synth Brass 1 (program 62), and how close it sounds depends on what plays the file. For a real airhorn, put a sampler on the `Airhorn` track.
+
+Current limits:
+
+- The model needs about a second of sound, so it misses quick stabs by itself. When it is at least 80% confident about one airhorn, the start of that blast is used to find every repeat of the same sample, first in the full mix and then in the vocal stem. Stabs in a song with no long, clear blast are still missed.
+- An airhorn buried under other instruments, or a different airhorn sample from the clearest one, can be missed.
+- Start times are accurate to a few hundredths of a second for matched repeats, and to roughly half a second otherwise.
+- Accuracy has not been measured across a wide set of recordings.
+- The notes always use the same pitch and slide, whatever the airhorn in the recording sounds like. Notes are cut to half a second at most. The CSV keeps the real length.
+- Any `Vocals` note that starts during an airhorn, or within 0.05 seconds of one, is removed, including real singing. False notes on other tracks are not removed.
+
+### Default Per-Stem Profiles (Fork)
+
+Defined in `DEFAULT_STEM_PROFILES` ([basic_pitch/stems.py](basic_pitch/stems.py)) and `DrumTranscriptionConfig` ([basic_pitch/drums.py](basic_pitch/drums.py)):
+
+| Stem | Track Name | GM Assignment | Freq Range (Hz) | Onset / Frame | Min Len / Energy Tol | RMS Gate | Monophonic |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `vocals` | `Vocals` | Program 53 (Voice Oohs) | `75–2400` | `0.40 / 0.24` | `55 ms / 5 frames` | `-28 dB` | Yes |
+| `other` | `Other` | Program 4 (Electric Piano 1) | `65–3600` | `0.40 / 0.25` | `50 ms / 4 frames` | `-28 dB` | No |
+| `bass` | `Bass` | Program 38 (Synth Bass 1) | `28–350` | `0.36 / 0.22` | `55 ms / 5 frames` | `-28 dB` | Yes |
+| `guitar`* | `Guitar` | Program 25 (Steel Guitar) | `75–2600` | `0.40 / 0.24` | `55 ms / 6 frames` | `-30 dB` | No |
+| `piano`* | `Piano` | Program 0 (Grand Piano) | `27.5–4200` | `0.42 / 0.25` | `60 ms / 6 frames` | `-32 dB` | No |
+| `drums` | `Drums` | Channel 10 (`36, 38, 39, 42, 46`) | Multi-band | Multi-band flux | — | `-34 dB` | — |
+
+\* `guitar` and `piano` stems are automatically used when `--demucs-model htdemucs_6s` is selected.
+
+### New CLI Flags (Fork)
+
+All upstream flags remain unchanged. This fork adds:
+
+| Flag | Type / Values | Default | Purpose |
+| --- | --- | --- | --- |
+| `--separate-stems` | flag | `False` | Run Demucs stem separation and emit a multi-track Format 1 MIDI. |
+| `--demucs-model` | string (`htdemucs`, `htdemucs_ft`, `htdemucs_6s`, ...) | `htdemucs` | Pretrained Demucs model used with `--separate-stems`. |
+| `--demucs-device` | `auto \| mps \| cuda \| cpu` | `auto` | PyTorch compute device for Demucs separation. |
+| `--stems-dir` | directory path | `None` | Reuse pre-separated `<stem>.wav` files instead of running Demucs. |
+| `--save-stems` | flag | `False` | Save separated stereo stem WAVs to `<output_dir>/<name>_stems/`. |
+| `--save-stem-midis` | flag | `False` | Also save individual `<name>_<stem>_basic_pitch.mid` files. |
+| `--no-drums` | flag | `False` | Omit the GM Channel 10 drum track in multi-track mode. |
+| `--detect-sound` | `airhorn` (repeatable) | none | Give a particular sound its own track in multi-track mode. |
+| `--auto-tempo` | flag | `False`\* | Estimate BPM automatically via `librosa.beat.beat_track`. (\*Enabled automatically in multi-track mode unless `--midi-tempo` is explicitly set.) |
+| `--energy-tolerance` | int (frames) | `11` | Max consecutive below-threshold frames bridged within a note (lower values keep staccato notes crisp). |
+| `--rms-gate-db` | float (dB) | `None` | Suppress note/onset activations when frame RMS is below this dB relative to the 95th percentile (e.g. `-30`). |
+| `--audio-velocity` | flag | `False` | Modulate MIDI note velocities using local audio loudness. |
+| `--smooth-pitch-bends` | flag | `False` | Apply parabolic sub-bin contour interpolation, smoothing, and end-of-note zero pitch-bend reset. |
+| `--pitch-bend-range` | int (semitones) | `2` | MIDI pitch wheel range; emits RPN `0,0` Pitch Bend Sensitivity CCs when `!= 2`. |
+| `--overwrite` | flag | `False` | Overwrite existing output files instead of raising `IOError`. |
+
+### Fork Programmatic API
+
+```python
+from basic_pitch import FilenameSuffix, build_icassp_2022_model_path
+from basic_pitch.inference import Model
+from basic_pitch.stems import predict_multitrack
+
+model = Model(build_icassp_2022_model_path(FilenameSuffix.onnx))
+stem_results, multitrack_midi = predict_multitrack(
+    "song.mp3",
+    model_or_model_path=model,
+    demucs_model="htdemucs",
+    include_drums=True,
+    auto_tempo=True,
+    pitch_bend_range_semitones=2,
+)
+multitrack_midi.write("song_multitrack.mid")
+```
+
+Additional public helpers added in this fork:
+- `basic_pitch.stems.predict_multitrack_and_save`, `StemProfile`, `DEFAULT_STEM_PROFILES`, `separate_stems`, `load_stems_from_dir`, `merge_stem_instruments`
+- `basic_pitch.drums.transcribe_drums_audio`, `DrumTranscriptionConfig`
+- `basic_pitch.inference.predict_from_audio`, `run_inference_from_audio`, `estimate_tempo`, plus opt-in kwargs on `predict()` (`auto_tempo`, `energy_tolerance`, `rms_gate_db`, `use_audio_velocity`, `smooth_pitch_bends`, `pitch_bend_range_semitones`, `reset_pitch_bends`, `instrument_program`, `instrument_name`, `monophonic`)
+- `basic_pitch.note_creation.apply_rms_gate`, `apply_audio_velocity`, `filter_monophonic_notes`
+
+---
 
 ### Research Paper
 This library was released in conjunction with Spotify's publication at [ICASSP 2022](https://2022.ieeeicassp.org/). You can read more about this research in the paper, [A Lightweight Instrument-Agnostic Model for Polyphonic Note Transcription and Multipitch Estimation](https://arxiv.org/abs/2203.09893).

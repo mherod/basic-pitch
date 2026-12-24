@@ -19,7 +19,6 @@ import numpy as np
 
 from enum import Enum
 
-
 SEMITONES_PER_OCTAVE = 12  # for frequency bin calculations
 
 FFT_HOP = 256
@@ -55,9 +54,9 @@ DATASET_SAMPLING_FREQUENCY = {
 }
 
 
-def _freq_bins(bins_per_semitone: int, base_frequency: float, n_semitones: int) -> np.array:
+def _freq_bins(bins_per_semitone: int, base_frequency: float, n_semitones: int) -> np.ndarray:
     d = 2.0 ** (1.0 / (SEMITONES_PER_OCTAVE * bins_per_semitone))
-    bin_freqs = base_frequency * d ** np.arange(bins_per_semitone * n_semitones)
+    bin_freqs: np.ndarray = base_frequency * d ** np.arange(bins_per_semitone * n_semitones)
     return bin_freqs
 
 

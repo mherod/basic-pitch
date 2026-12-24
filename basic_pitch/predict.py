@@ -26,7 +26,7 @@ from basic_pitch import (
     build_icassp_2022_model_path,
 )
 from basic_pitch.inference import Model
-
+from basic_pitch.sound_events import SOUND_CLASSES
 
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
@@ -121,8 +121,100 @@ def main() -> None:
     parser.add_argument(
         "--midi-tempo",
         type=float,
-        default=120,
-        help="The tempo for the midi file.",
+        default=None,
+        help="The tempo for the midi file (defaults to 120, or auto-detected with --auto-tempo / --separate-stems).",
+    )
+    parser.add_argument(
+        "--auto-tempo",
+        default=False,
+        action="store_true",
+        help="Automatically estimate tempo (BPM) from the input audio.",
+    )
+    parser.add_argument(
+        "--energy-tolerance",
+        type=int,
+        default=11,
+        help="Maximum consecutive below-threshold frames bridged within a note (default 11).",
+    )
+    parser.add_argument(
+        "--rms-gate-db",
+        type=float,
+        default=None,
+        help="Suppress note activations when frame RMS is below this many dB from the 95th percentile (e.g. -30).",
+    )
+    parser.add_argument(
+        "--audio-velocity",
+        default=False,
+        action="store_true",
+        help="Scale MIDI note velocities using local audio loudness.",
+    )
+    parser.add_argument(
+        "--smooth-pitch-bends",
+        default=False,
+        action="store_true",
+        help="Use sub-bin parabolic interpolation, smoothing, and zero-reset for pitch bends.",
+    )
+    parser.add_argument(
+        "--pitch-bend-range",
+        type=int,
+        default=2,
+        help="Pitch bend wheel range in semitones (default 2; emits RPN 0,0 sensitivity when != 2).",
+    )
+    parser.add_argument(
+        "--separate-stems",
+        default=False,
+        action="store_true",
+        help="Separate audio into stems (vocals, bass, other, drums) via Demucs and create a multi-track MIDI.",
+    )
+    parser.add_argument(
+        "--demucs-model",
+        type=str,
+        default="htdemucs",
+        help="Demucs model used with --separate-stems (default: htdemucs).",
+    )
+    parser.add_argument(
+        "--demucs-device",
+        type=str,
+        default="auto",
+        help="Compute device for Demucs: auto, mps, cuda, or cpu (default: auto).",
+    )
+    parser.add_argument(
+        "--stems-dir",
+        type=str,
+        default=None,
+        help="Reuse pre-separated <stem>.wav files from this directory instead of running Demucs.",
+    )
+    parser.add_argument(
+        "--save-stems",
+        default=False,
+        action="store_true",
+        help="Save separated stem WAV files alongside outputs when using --separate-stems.",
+    )
+    parser.add_argument(
+        "--save-stem-midis",
+        default=False,
+        action="store_true",
+        help="Also save an individual MIDI file for each separated stem.",
+    )
+    parser.add_argument(
+        "--no-drums",
+        default=False,
+        action="store_true",
+        help="Omit the GM drum track when using --separate-stems.",
+    )
+    parser.add_argument(
+        "--detect-sound",
+        action="append",
+        choices=sorted(SOUND_CLASSES),
+        default=[],
+        help="Find a particular sound in the full mix and give it its own MIDI track. Repeat for more sounds. "
+        "Requires --separate-stems or --stems-dir. Downloads a 16 MB model on first use.",
+    )
+    parser.add_argument(
+        "--overwrite",
+        default=False,
+        action="store_true",
+        help="Overwrite existing output files instead of failing.",
     )
     parser.add_argument(
         "--debug-file",
@@ -136,6 +228,8 @@ def main() -> None:
         help="Skip the melodia trick.",
     )
     args = parser.parse_args()
+    if args.detect_sound and not (args.separate_stems or args.stems_dir):
+        parser.error("--detect-sound requires --separate-stems or --stems-dir")
 
     print("")
     print("✨✨✨✨✨✨✨✨✨")
@@ -165,25 +259,58 @@ def main() -> None:
         model = Model(args.model_path)
 
     try:
-        predict_and_save(
-            audio_path_list,
-            output_dir,
-            args.save_midi,
-            args.sonify_midi,
-            args.save_model_outputs,
-            args.save_note_events,
-            model,
-            args.onset_threshold,
-            args.frame_threshold,
-            args.minimum_note_length,
-            args.minimum_frequency,
-            args.maximum_frequency,
-            args.multiple_pitch_bends,
-            not args.no_melodia,
-            pathlib.Path(args.debug_file) if args.debug_file else None,
-            args.sonification_samplerate,
-            args.midi_tempo,
-        )
+        if args.separate_stems or args.stems_dir:
+            from basic_pitch.stems import predict_multitrack_and_save
+
+            predict_multitrack_and_save(
+                audio_path_list,
+                output_dir,
+                args.save_midi,
+                args.sonify_midi,
+                args.save_note_events,
+                model,
+                demucs_model=args.demucs_model,
+                demucs_device=args.demucs_device,
+                stems_dir=args.stems_dir,
+                save_stems=args.save_stems,
+                save_stem_midis=args.save_stem_midis,
+                include_drums=not args.no_drums,
+                midi_tempo=args.midi_tempo,
+                auto_tempo=args.auto_tempo or args.midi_tempo is None,
+                melodia_trick=not args.no_melodia,
+                sonification_samplerate=args.sonification_samplerate,
+                pitch_bend_range_semitones=args.pitch_bend_range,
+                overwrite=args.overwrite,
+                sound_labels=args.detect_sound,
+            )
+        else:
+            predict_and_save(
+                audio_path_list,
+                output_dir,
+                args.save_midi,
+                args.sonify_midi,
+                args.save_model_outputs,
+                args.save_note_events,
+                model,
+                args.onset_threshold,
+                args.frame_threshold,
+                args.minimum_note_length,
+                args.minimum_frequency,
+                args.maximum_frequency,
+                args.multiple_pitch_bends,
+                not args.no_melodia,
+                pathlib.Path(args.debug_file) if args.debug_file else None,
+                args.sonification_samplerate,
+                args.midi_tempo if args.midi_tempo is not None else 120.0,
+                auto_tempo=args.auto_tempo,
+                energy_tolerance=args.energy_tolerance,
+                rms_gate_db=args.rms_gate_db,
+                use_audio_velocity=args.audio_velocity,
+                smooth_pitch_bends=args.smooth_pitch_bends,
+                pitch_bend_range_semitones=args.pitch_bend_range,
+                reset_pitch_bends=args.smooth_pitch_bends,
+                overwrite=args.overwrite,
+            )
         print("\n✨ Done ✨\n")
     except IOError as ioe:
         print(ioe)
