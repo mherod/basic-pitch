@@ -45,6 +45,13 @@ from basic_pitch.inference import (
     save_note_events,
 )
 import basic_pitch.note_creation as infer
+from basic_pitch.sound_events import (
+    SoundEvent,
+    SoundEventModel,
+    detect_sound_events,
+    save_sound_events,
+    sound_events_to_instrument,
+)
 
 DEFAULT_DEMUCS_MODEL = "htdemucs"
 STEM_TRACK_ORDER = ("vocals", "other", "guitar", "piano", "bass", "drums")
@@ -307,6 +314,8 @@ def predict_multitrack(
     auto_tempo: bool = True,
     melodia_trick: bool = True,
     pitch_bend_range_semitones: int = 2,
+    sound_labels: Sequence[str] = (),
+    sound_event_model: Optional[SoundEventModel] = None,
 ) -> Tuple[Dict[str, StemTranscriptionResult], pretty_midi.PrettyMIDI]:
     """Separate an audio mix into stems and transcribe them into a multi-track MIDI.
 
@@ -324,16 +333,40 @@ def predict_multitrack(
         auto_tempo: Detect BPM automatically from the full mix when ``midi_tempo is None``.
         melodia_trick: Whether to apply the melodia trick during melodic stem decoding.
         pitch_bend_range_semitones: Pitch wheel range in semitones for melodic stems.
+        sound_labels: Particular sounds to find in the full mix, such as ``airhorn``. Each gets its own track.
+        sound_event_model: Optional loaded model for ``sound_labels``. Loaded on demand when omitted.
 
     Returns:
-        Tuple of ``(results_by_stem, merged_multitrack_midi)``.
+        Tuple of ``(results_by_stem, merged_multitrack_midi)``. Detected sounds are included under their label.
     """
     model = model_or_model_path if isinstance(model_or_model_path, Model) else Model(model_or_model_path)
 
+    detect_tempo = midi_tempo is None and auto_tempo
+    if detect_tempo or sound_labels:
+        mix_audio, _ = librosa.load(str(audio_path), sr=AUDIO_SAMPLE_RATE, mono=True)
+
+    results: Dict[str, StemTranscriptionResult] = {}
+    if sound_labels:
+        # The full mix is used because separation can split one sound across several stems.
+        print(f"Listening for sounds: {', '.join(sound_labels)}...")
+        sound_events = detect_sound_events(
+            mix_audio, AUDIO_SAMPLE_RATE, sound_event_model or SoundEventModel(), sound_labels
+        )
+        for label in sound_labels:
+            sound_inst = sound_events_to_instrument(sound_events, label)
+            print(f"Found {len(sound_inst.notes)} {label} event(s)")
+            results[label] = StemTranscriptionResult(
+                stem_name=label,
+                instrument=sound_inst,
+                note_events=[
+                    (note.start, note.end, note.pitch, event.confidence, None)
+                    for note, event in zip(sound_inst.notes, (e for e in sound_events if e.label == label))
+                ],
+            )
+
     if midi_tempo is not None:
         resolved_tempo = float(midi_tempo)
-    elif auto_tempo:
-        mix_audio, _ = librosa.load(str(audio_path), sr=AUDIO_SAMPLE_RATE, mono=True)
+    elif detect_tempo:
         resolved_tempo = estimate_tempo(mix_audio, AUDIO_SAMPLE_RATE)
         print(f"Detected tempo: {resolved_tempo:.1f} BPM")
     else:
@@ -353,7 +386,6 @@ def predict_multitrack(
     if stem_profiles:
         profiles.update(stem_profiles)
 
-    results: Dict[str, StemTranscriptionResult] = {}
     for stem_name, stem_wave in stems_audio.items():
         if stem_name == "drums":
             if not include_drums:
@@ -444,10 +476,12 @@ def predict_multitrack_and_save(
     sonification_samplerate: int = DEFAULT_SONIFICATION_SAMPLERATE,
     pitch_bend_range_semitones: int = 2,
     overwrite: bool = False,
+    sound_labels: Sequence[str] = (),
 ) -> None:
     """Run multi-track stem transcription for each input audio file and save outputs."""
     out_dir = pathlib.Path(output_directory)
     model = model_or_model_path if isinstance(model_or_model_path, Model) else Model(model_or_model_path)
+    sound_event_model = SoundEventModel() if sound_labels else None
 
     for audio_path in audio_path_list:
         print("")
@@ -464,6 +498,8 @@ def predict_multitrack_and_save(
             auto_tempo=auto_tempo,
             melodia_trick=melodia_trick,
             pitch_bend_range_semitones=pitch_bend_range_semitones,
+            sound_labels=sound_labels,
+            sound_event_model=sound_event_model,
         )
 
         if save_midi:
@@ -512,3 +548,17 @@ def predict_multitrack_and_save(
             except Exception as e:
                 failed_to_save(OutputExtensions.NOTE_EVENTS.name, note_events_path)
                 raise e
+
+            if sound_labels:
+                sound_events_path = out_dir / f"{basename}_sound_events.csv"
+                if sound_events_path.exists() and not overwrite:
+                    raise IOError(f"  🚨 {sound_events_path} already exists and would be overwritten.")
+                save_sound_events(
+                    sorted(
+                        SoundEvent(start, end, label, confidence)
+                        for label in sound_labels
+                        for start, end, _, confidence, _ in stem_results[label].note_events
+                    ),
+                    sound_events_path,
+                )
+                file_saved_confirmation(OutputExtensions.NOTE_EVENTS.name, sound_events_path)

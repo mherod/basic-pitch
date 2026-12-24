@@ -26,6 +26,7 @@ from basic_pitch import (
     build_icassp_2022_model_path,
 )
 from basic_pitch.inference import Model
+from basic_pitch.sound_events import SOUND_CLASSES
 
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
@@ -202,6 +203,14 @@ def main() -> None:
         help="Omit the GM drum track when using --separate-stems.",
     )
     parser.add_argument(
+        "--detect-sound",
+        action="append",
+        choices=sorted(SOUND_CLASSES),
+        default=[],
+        help="Find a particular sound in the full mix and give it its own MIDI track. Repeat for more sounds. "
+        "Requires --separate-stems or --stems-dir. Downloads a 16 MB model on first use.",
+    )
+    parser.add_argument(
         "--overwrite",
         default=False,
         action="store_true",
@@ -219,6 +228,8 @@ def main() -> None:
         help="Skip the melodia trick.",
     )
     args = parser.parse_args()
+    if args.detect_sound and not (args.separate_stems or args.stems_dir):
+        parser.error("--detect-sound requires --separate-stems or --stems-dir")
 
     print("")
     print("✨✨✨✨✨✨✨✨✨")
@@ -270,6 +281,7 @@ def main() -> None:
                 sonification_samplerate=args.sonification_samplerate,
                 pitch_bend_range_semitones=args.pitch_bend_range,
                 overwrite=args.overwrite,
+                sound_labels=args.detect_sound,
             )
         else:
             predict_and_save(

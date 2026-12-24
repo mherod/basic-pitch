@@ -106,6 +106,24 @@ basic-pitch --model-serialization onnx --auto-tempo --rms-gate-db -30 \
   /path/to/output_dir /path/to/solo_instrument.wav
 ```
 
+### Detecting Particular Sounds (Fork, Experimental)
+
+Basic Pitch finds notes but cannot tell what made them, so an airhorn is normally written as false notes on the vocal or "other" track. `--detect-sound airhorn` finds airhorns and gives them their own `Airhorn` track:
+
+```bash
+basic-pitch --model-serialization onnx --separate-stems --detect-sound airhorn --save-note-events --overwrite \
+  /path/to/output_dir /path/to/song.mp3
+```
+
+With `--save-note-events`, the start, end and confidence of each sound are also saved to `<name>_sound_events.csv`. Detection ([basic_pitch/sound_events.py](basic_pitch/sound_events.py)) runs a pretrained [YAMNet](https://huggingface.co/audiomagic/yamnet-onnx) model over the full mix. The 16 MB model is downloaded and checksum-verified on first use, and needs `onnxruntime` (included in `[multitrack]`).
+
+Current limits:
+
+- An airhorn buried under other instruments can be missed.
+- Start and end times are accurate to roughly half a second.
+- Each note marks when the sound happens. Its pitch is a fixed placeholder.
+- The false notes on the other tracks are not removed.
+
 ### Default Per-Stem Profiles (Fork)
 
 Defined in `DEFAULT_STEM_PROFILES` ([basic_pitch/stems.py](basic_pitch/stems.py)) and `DrumTranscriptionConfig` ([basic_pitch/drums.py](basic_pitch/drums.py)):
@@ -134,6 +152,7 @@ All upstream flags remain unchanged. This fork adds:
 | `--save-stems` | flag | `False` | Save separated stereo stem WAVs to `<output_dir>/<name>_stems/`. |
 | `--save-stem-midis` | flag | `False` | Also save individual `<name>_<stem>_basic_pitch.mid` files. |
 | `--no-drums` | flag | `False` | Omit the GM Channel 10 drum track in multi-track mode. |
+| `--detect-sound` | `airhorn` (repeatable) | none | Give a particular sound its own track in multi-track mode. |
 | `--auto-tempo` | flag | `False`\* | Estimate BPM automatically via `librosa.beat.beat_track`. (\*Enabled automatically in multi-track mode unless `--midi-tempo` is explicitly set.) |
 | `--energy-tolerance` | int (frames) | `11` | Max consecutive below-threshold frames bridged within a note (lower values keep staccato notes crisp). |
 | `--rms-gate-db` | float (dB) | `None` | Suppress note/onset activations when frame RMS is below this dB relative to the 95th percentile (e.g. `-30`). |

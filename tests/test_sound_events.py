@@ -17,14 +17,17 @@
 
 import io
 import pathlib
+import sys
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import numpy.typing as npt
 import pytest
+from scipy.io import wavfile
 
-from basic_pitch import sound_events
+from basic_pitch import predict, sound_events
 from basic_pitch.sound_events import SOUND_CLASSES, SoundEvent, SoundEventModel
+from basic_pitch.stems import predict_multitrack
 
 AIRHORN = SOUND_CLASSES["airhorn"]
 N_FRAMES = 10
@@ -118,3 +121,34 @@ def test_fetch_model_reuses_the_cached_file(tmp_path: pathlib.Path, monkeypatch:
     cache_path = tmp_path / "yamnet.onnx"
     cache_path.write_bytes(b"cached")
     assert sound_events.fetch_model(cache_path) == cache_path
+
+
+def test_predict_multitrack_adds_a_track_for_each_sound(tmp_path: pathlib.Path) -> None:
+    sample_rate = 22050
+    silence = np.zeros(6 * sample_rate, dtype=np.int16)
+    mix_path = tmp_path / "mix.wav"
+    stems_dir = tmp_path / "stems"
+    stems_dir.mkdir()
+    wavfile.write(mix_path, sample_rate, silence)
+    wavfile.write(stems_dir / "drums.wav", sample_rate, silence)
+
+    results, midi = predict_multitrack(
+        mix_path,
+        stems_dir=stems_dir,
+        midi_tempo=120.0,
+        sound_labels=["airhorn"],
+        sound_event_model=FakeModel(_scores({3: 0.6, 4: 0.9})),
+    )
+
+    assert set(results) == {"airhorn", "drums"}
+    assert [inst.name for inst in midi.instruments] == ["Airhorn"]
+    ((start, end, pitch, confidence, bends),) = results["airhorn"].note_events
+    np.testing.assert_allclose((start, end, confidence), (1.68, 2.64, 0.9), atol=1e-6)
+    assert (pitch, bends) == (AIRHORN.midi_pitch, None)
+
+
+def test_detect_sound_flag_requires_stems(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(sys, "argv", ["basic-pitch", "--detect-sound", "airhorn", "out", "song.mp3"])
+    with pytest.raises(SystemExit):
+        predict.main()
+    assert "--detect-sound requires" in capsys.readouterr().err
