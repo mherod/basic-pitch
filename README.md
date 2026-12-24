@@ -119,8 +119,10 @@ With `--save-note-events`, the start, end and confidence of each sound are also 
 
 Current limits:
 
-- An airhorn buried under other instruments can be missed.
-- Start and end times are accurate to roughly half a second.
+- The model needs about a second of sound, so it misses quick stabs by itself. When it is at least 80% confident about one airhorn, the start of that blast is used to find every repeat of the same sample. Stabs in a song with no long, clear blast are still missed.
+- An airhorn buried under other instruments, or a different airhorn sample from the clearest one, can be missed.
+- Start times are accurate to a few hundredths of a second for matched repeats, and to roughly half a second otherwise.
+- Accuracy has not been measured across a wide set of recordings.
 - Each note marks when the sound happens. Its pitch is a fixed placeholder.
 - The false notes on the other tracks are not removed.
 

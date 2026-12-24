@@ -30,6 +30,7 @@ import librosa
 import numpy as np
 import numpy.typing as npt
 import pretty_midi
+import scipy.signal
 
 # YAMNet, an AudioSet tagging model that takes a mono waveform. It is downloaded on first use.
 MODEL_URL = "https://huggingface.co/audiomagic/yamnet-onnx/resolve/main/yamnet.onnx"
@@ -42,6 +43,20 @@ MODEL_N_CLASSES = 521
 FRAME_HOP_S = 0.48
 FRAME_WINDOW_S = 0.96
 
+# Repeats of a sampled sound are found by matching the attack of one clear example against the rest of the audio.
+# A wrong example would be copied many times over, so only a very confident detection is used as one.
+REPEAT_MIN_CONFIDENCE = 0.8
+REPEAT_MIN_SIMILARITY = 0.7
+REPEAT_MIN_SPACING_S = 0.07
+ATTACK_LENGTH_S = 0.06
+ATTACK_SEARCH_S = 0.6
+ATTACK_RISE_S = 0.03
+TONE_MIN_SIMILARITY = 0.5
+MATCH_SAMPLE_RATE = 22050
+MATCH_HOP = 128
+MATCH_BINS_PER_OCTAVE = 48
+MAX_GLIDE_BINS = 40
+
 MIDI_VELOCITY = 100
 
 
@@ -52,6 +67,8 @@ class SoundClass(NamedTuple):
         class_index: Index of the sound in the tagging model's output.
         threshold: Minimum score, between 0 and 1, for a frame to count as this sound.
         max_gap_s: Detections separated by no more than this are joined into one event.
+        find_repeats: Whether to look for repeats of the clearest detection. This suits sounds that are usually
+            samples, and finds quick stabs that are too short for the tagging model.
         midi_program: General MIDI program for the sound's track.
         midi_pitch: Note that marks each event. It is a marker, not a pitch estimate.
     """
@@ -59,6 +76,7 @@ class SoundClass(NamedTuple):
     class_index: int
     threshold: float
     max_gap_s: float
+    find_repeats: bool
     midi_program: int
     midi_pitch: int
 
@@ -66,11 +84,15 @@ class SoundClass(NamedTuple):
 # To support another sound, add its AudioSet class index and a threshold measured on real recordings.
 # The airhorn threshold is provisional: it has not been measured yet.
 SOUND_CLASSES: Dict[str, SoundClass] = {
-    "airhorn": SoundClass(class_index=312, threshold=0.3, max_gap_s=0.48, midi_program=62, midi_pitch=69),
+    "airhorn": SoundClass(
+        class_index=312, threshold=0.3, max_gap_s=0.48, find_repeats=True, midi_program=62, midi_pitch=69
+    ),
 }
 
 
 class SoundEvent(NamedTuple):
+    """One sound. Confidence is the model's score, or for a repeat its similarity to the clearest detection."""
+
     start_time_s: float
     end_time_s: float
     label: str
@@ -161,8 +183,141 @@ def detect_sound_events(
 
     scores = model.predict(audio, sample_rate)
     duration_s = len(audio) / sample_rate
-    events = [event for label in labels for event in scores_to_events(scores, duration_s, label, SOUND_CLASSES[label])]
+    events: List[SoundEvent] = []
+    for label in labels:
+        found = scores_to_events(scores, duration_s, label, SOUND_CLASSES[label])
+        events.extend(add_repeats(audio, sample_rate, found) if SOUND_CLASSES[label].find_repeats else found)
     return sorted(events)
+
+
+def add_repeats(
+    audio: npt.NDArray[np.float32], sample_rate: int, sound_events: Sequence[SoundEvent]
+) -> List[SoundEvent]:
+    """Use the most confident event as an example, correct its start time, and add every repeat of it.
+
+    Args:
+        audio: Mono audio waveform.
+        sample_rate: Sample rate of audio.
+        sound_events: Detections of one kind of sound.
+
+    Returns:
+        Events in time order. They are returned unchanged if none is confident enough to use as an example.
+    """
+    example = max(sound_events, key=lambda event: event.confidence, default=None)
+    if example is None or example.confidence < REPEAT_MIN_CONFIDENCE:
+        return list(sound_events)
+
+    waveform = np.asarray(audio, dtype=np.float32)
+    if sample_rate != MATCH_SAMPLE_RATE:
+        waveform = librosa.resample(waveform, orig_sr=sample_rate, target_sr=MATCH_SAMPLE_RATE)
+    # Fine pitch bins, so that a gliding pitch and its harmonics make a distinctive picture.
+    magnitude = np.abs(
+        librosa.cqt(
+            waveform,
+            sr=MATCH_SAMPLE_RATE,
+            hop_length=MATCH_HOP,
+            fmin=librosa.note_to_hz("C4"),
+            n_bins=4 * MATCH_BINS_PER_OCTAVE,
+            bins_per_octave=MATCH_BINS_PER_OCTAVE,
+            filter_scale=0.35,
+        )
+    )
+    spectrogram = np.log1p(200 * magnitude / max(float(np.percentile(magnitude, 99.5)), 1e-6))
+    frame_rate = MATCH_SAMPLE_RATE / MATCH_HOP
+
+    example_frame = _example_start(spectrogram, example, frame_rate)
+    if example_frame is None:
+        return list(sound_events)
+    attack = spectrogram[:, example_frame : example_frame + int(ATTACK_LENGTH_S * frame_rate)]
+
+    similarity = _similarity(spectrogram, attack)
+    peaks, _ = scipy.signal.find_peaks(
+        similarity, height=REPEAT_MIN_SIMILARITY, distance=max(1, int(REPEAT_MIN_SPACING_S * frame_rate))
+    )
+    peaks = peaks[np.abs(peaks - example_frame) >= attack.shape[1]]
+    starts = np.sort(np.append(peaks, example_frame))
+
+    repeats = []
+    for i, start in enumerate(starts):
+        limit = int(starts[i + 1]) if i + 1 < len(starts) else spectrogram.shape[1]
+        if start == example_frame:
+            end_s, confidence = min(example.end_time_s, limit / frame_rate), example.confidence
+        else:
+            end_s = _repeat_end(spectrogram, example_frame, int(start), limit, attack.shape[1]) / frame_rate
+            confidence = min(1.0, float(similarity[start]))
+        repeats.append(SoundEvent(float(start / frame_rate), float(end_s), example.label, confidence))
+
+    # The matched times are more precise, so they replace any coarse detection of the same sound.
+    others = [
+        event
+        for event in sound_events
+        if event is not example
+        and not any(r.start_time_s < event.end_time_s and event.start_time_s < r.end_time_s for r in repeats)
+    ]
+    return sorted(repeats + others)
+
+
+def _example_start(spectrogram: npt.NDArray[np.float32], example: SoundEvent, frame_rate: float) -> Optional[int]:
+    """Find the frame where an event really starts, or None if it has no clear start.
+
+    The event's steady middle is followed backwards for as long as the same tone is heard at any nearby pitch, because
+    an airhorn slides into its final pitch. Looking only for the biggest change nearby would often find a drum hit.
+    """
+    start, end = int(example.start_time_s * frame_rate), int(example.end_time_s * frame_rate)
+    quarter = (end - start) // 4
+    steady = np.median(spectrogram[:, start + quarter : max(end - quarter, start + quarter + 1)], axis=1)
+    if steady.max() - steady.min() < 1e-6:
+        return None
+
+    earliest = max(0, start - int(ATTACK_SEARCH_S * frame_rate))
+    columns = spectrogram[:, earliest : start + 2 * quarter]
+    if columns.shape[1] == 0:
+        return None
+    alike = np.full(columns.shape[1], -1.0)
+    for shift in range(-MAX_GLIDE_BINS, MAX_GLIDE_BINS + 1):
+        tone = steady[max(0, -shift) : len(steady) - max(0, shift)]
+        shifted = columns[max(0, shift) : len(steady) - max(0, -shift)]
+        alike = np.maximum(alike, _column_correlation(shifted, tone))
+    unlike = np.flatnonzero(scipy.signal.medfilt(alike, 5) < TONE_MIN_SIMILARITY)
+    tone_start = earliest + (int(unlike[-1]) + 1 if unlike.size else 0)
+
+    # The tone is recognisable just after it begins, so step back to the biggest rise beside it.
+    first = max(0, tone_start - int(ATTACK_RISE_S * frame_rate))
+    rise = np.maximum(0, np.diff(spectrogram[:, first : tone_start + 2], axis=1)).sum(axis=0)
+    return first + int(rise.argmax()) if rise.size and rise.max() > 0 else None
+
+
+def _column_correlation(columns: npt.NDArray[np.float32], tone: npt.NDArray[np.float32]) -> npt.NDArray[np.float64]:
+    """Correlate every column with one tone. Results are between -1 and 1."""
+    centred = (tone - tone.mean())[:, np.newaxis]
+    centred_columns = columns - columns.mean(axis=0)
+    norms = np.linalg.norm(centred) * np.linalg.norm(centred_columns, axis=0)
+    return np.asarray((centred_columns * centred).sum(axis=0) / np.maximum(norms, 1e-6), dtype=np.float64)
+
+
+def _similarity(spectrogram: npt.NDArray[np.float32], pattern: npt.NDArray[np.float32]) -> npt.NDArray[np.float64]:
+    """Correlate a pattern with every position in a spectrogram. Results are between -1 and 1."""
+    centred = pattern - pattern.mean()
+    pattern_norm = np.linalg.norm(centred)
+    products = scipy.signal.correlate(spectrogram, centred, mode="valid")[0]
+    window = np.ones(pattern.shape[1])
+    sums = np.convolve(spectrogram.sum(axis=0), window, mode="valid")
+    squares = np.convolve((spectrogram**2).sum(axis=0), window, mode="valid")
+    norms = np.sqrt(np.maximum(squares - sums**2 / pattern.size, 0))
+    # The floor stops near-silence from matching by chance.
+    return np.asarray(products / (pattern_norm * np.maximum(norms, 0.1 * pattern_norm)), dtype=np.float64)
+
+
+def _repeat_end(
+    spectrogram: npt.NDArray[np.float32], example_frame: int, start: int, limit: int, attack_frames: int
+) -> int:
+    """Follow a repeat for as long as it keeps sounding like the example, up to a frame limit."""
+    length = min(limit - start, spectrogram.shape[1] - example_frame)
+    for offset in range(attack_frames, length):
+        column = spectrogram[:, start + offset : start + offset + 1]
+        if _column_correlation(column, spectrogram[:, example_frame + offset])[0] < TONE_MIN_SIMILARITY:
+            return start + offset
+    return start + length
 
 
 def scores_to_events(

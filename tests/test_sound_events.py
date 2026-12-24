@@ -85,6 +85,49 @@ def test_detect_sound_events_rejects_unknown_labels() -> None:
         sound_events.detect_sound_events(np.zeros(10, dtype=np.float32), 16000, FakeModel(_scores({})), ["kazoo"])
 
 
+def _horn(length_s: float, sample_rate: int, slide_semitones: float) -> npt.NDArray[np.float64]:
+    """A buzzy tone that slides for its first 0.2 s into 300 Hz, as an airhorn does."""
+    t = np.arange(int(length_s * sample_rate)) / sample_rate
+    frequency = 300 * 2 ** (slide_semitones / 12 * np.maximum(0, 1 - t / 0.2))
+    phase = 2 * np.pi * np.cumsum(frequency) / sample_rate
+    tone = np.sum([np.sin(k * phase) / k for k in range(1, 13)], axis=0)
+    fade = np.minimum(1, np.minimum(t, t[::-1]) / 0.004)
+    return np.asarray(0.2 * tone * fade, dtype=np.float64)
+
+
+@pytest.mark.parametrize("sample_rate", [22050, 44100])
+def test_quick_repeats_are_found_from_one_clear_example(sample_rate: int) -> None:
+    long_blast, stabs = 3.0, [1.0, 1.16, 1.32, 1.43, 4.8]
+    rng = np.random.default_rng(0)
+    audio = rng.normal(0, 0.001, int(DURATION_S * sample_rate))
+
+    def add(start_s: float, sound: npt.NDArray[np.float64]) -> None:
+        start = int(start_s * sample_rate)
+        audio[start : start + len(sound)] += sound
+
+    add(long_blast, _horn(1.2, sample_rate, 7))
+    for stab in stabs:
+        add(stab, _horn(0.08, sample_rate, 7))
+    # Sounds that must not match: a steady note, a note sliding the other way, and a drum hit beside the long blast.
+    add(0.3, _horn(0.3, sample_rate, 0))
+    add(2.0, _horn(0.3, sample_rate, -7))
+    add(2.8, rng.normal(0, 0.3, int(0.05 * sample_rate)))
+
+    # The tagging model only notices the long blast, and reports it late.
+    model = FakeModel(_scores({6: 0.9, 7: 0.94}))
+    events = sound_events.detect_sound_events(audio.astype(np.float32), sample_rate, model)
+
+    starts = [e.start_time_s for e in events]
+    assert len(starts) == len(stabs) + 1, starts
+    np.testing.assert_allclose(starts, sorted(stabs + [long_blast]), atol=0.03)
+    assert all(e.start_time_s < e.end_time_s for e in events)
+    assert all(a.end_time_s <= b.start_time_s for a, b in zip(events, events[1:]))
+
+    # A doubtful detection is not used as an example.
+    doubtful = FakeModel(_scores({6: 0.5, 7: 0.6}))
+    assert len(sound_events.detect_sound_events(audio.astype(np.float32), sample_rate, doubtful)) == 1
+
+
 def test_sound_events_to_instrument() -> None:
     events = [SoundEvent(1.0, 2.0, "airhorn", 0.9), SoundEvent(3.0, 4.0, "something else", 0.9)]
     instrument = sound_events.sound_events_to_instrument(events, "airhorn")
