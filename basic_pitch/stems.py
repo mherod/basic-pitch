@@ -759,8 +759,12 @@ def predict_multitrack(
     resolution = 220
     if performance:
         from basic_pitch.performance import RESOLUTION, arrange
+        from basic_pitch.stem_identity import identify
 
         resolution = RESOLUTION
+        content = identify({k: v for k, v in stems_audio.items() if k in results}, stems_sr, sound_event_model)
+        if content.sung is False:
+            print("No clear singing in the vocal stem. Its notes will not be played by a voice")
         protected = {clip.stem for clip in clips}
         # The loop review already verified individual piano attacks across repeats.
         if "piano" in results and results["piano"].piano_loop is not None:
@@ -776,6 +780,7 @@ def predict_multitrack(
             protected,
             tune_strength=auto_tune_strength,
             routes=routes,
+            content=content,
         )
         # Both renders share one inference, tempo, rhythm section and sound detections.
         first = {
@@ -788,7 +793,13 @@ def predict_multitrack(
             on_first_pass(deepcopy(merge_stem_instruments(list(first.values()), resolved_tempo, resolution=resolution)))
         if on_reference is not None:
             for reference in _references(stems_audio, stems_sr, first, changes, routes):
-                on_reference(reference)
+                on_reference(
+                    replace(
+                        reference,
+                        sung=content.sung if reference.stem == "vocals" else None,
+                        passages=tuple(content.passages.get(reference.stem, ())),
+                    )
+                )
         for name, part in changes.items():
             result = results.get(name, StemTranscriptionResult(name, part, [], tonality=tonality))
             results[name] = replay_result(result, part, resolved_tempo)

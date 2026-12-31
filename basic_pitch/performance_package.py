@@ -233,7 +233,8 @@ def save_package(
         if check is not None and match_sounds:
             print("Comparing voice and drum sounds with their stems...")
             after, choices["sounds"], tried = choose_sounds(after, references, check)
-            parts = _replay(parts, after, [choice["track"] for choice in choices["sounds"].values()])
+            resounded = [n for choice in choices["sounds"].values() for n in choice.get("tracks", [choice["track"]])]
+            parts = _replay(parts, after, resounded)
         if any(choices.values()):
             riffs = riff_report(parts, after)
         # A louder arrangement must not make the unchanged bass and drums quieter in B than in A.

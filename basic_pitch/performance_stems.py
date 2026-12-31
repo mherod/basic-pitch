@@ -25,6 +25,7 @@ from basic_pitch.performance_hits import RATE, check_hits, compare_hits
 from basic_pitch.performance_pitch import _LEAD_RATE
 from basic_pitch.performance_render import play_tracks
 from basic_pitch.performance_voice import compare_voice, follow_pitch
+from basic_pitch.stem_identity import Passage
 
 _ROLES = {"vocals": "melody", "bass": "bass", "drums": "drums"}
 _FAINT_DB = -30.0
@@ -44,6 +45,9 @@ class StemReference:
     ignored: Tuple[Tuple[float, float], ...] = ()
     # Other ways to play this stem, as tracks by result name. The first is in the arrangement.
     routes: Mapping[str, Mapping[str, pretty_midi.Instrument]] = field(default_factory=dict)
+    # Whether a vocal stem holds singing or speech. None means that nothing checked it.
+    sung: Optional[bool] = None
+    passages: Tuple[Passage, ...] = ()
 
 
 @dataclass
@@ -264,7 +268,8 @@ def _compare_stem(
     clash: bool,
     auditions: Optional[Path],
 ) -> Tuple[Dict[str, Any], StemEvidence]:
-    role = _ROLES.get(item.stem, "backing")
+    # Without singing, a vocal stem holds pieces of other instruments, and no single melody.
+    role = "backing" if item.sung is False else _ROLES.get(item.stem, "backing")
     label = item.stem.capitalize()
     recorded = resample(item.samples, item.rate, RATE)
     low = resample(item.samples, item.rate, ev._RATE)

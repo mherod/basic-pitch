@@ -313,7 +313,7 @@ def test_recorded_audio_and_its_sounds_stay_out_of_the_archive(tmp_path: Path) -
         False,
         False,
         references=[
-            StemReference(name, wave[:size], rate, (name.capitalize(),), (name.capitalize(),))
+            StemReference(name, wave[:size], rate, (name.capitalize(),), (name.capitalize(),), sung=name == "vocals")
             for name, wave in recorded.items()
         ],
         corrections=False,

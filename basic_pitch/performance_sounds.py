@@ -22,10 +22,18 @@ from basic_pitch import performance_evaluation as ev
 from basic_pitch import performance_stems as stems
 from basic_pitch.performance_hits import RATE, audition_kits, compare_hits, shape_velocities
 from basic_pitch.performance_render import play_tracks
-from basic_pitch.performance_voice import VOICES, audition_voices, compare_voice, voice_distance, voice_spectra
+from basic_pitch.performance_voice import (
+    VOICES,
+    audition_voices,
+    compare_voice,
+    match_expression,
+    voice_distance,
+    voice_spectra,
+)
 from basic_pitch.soundfont import Preset, write_soundfont
 from basic_pitch.source_kit import build_kit
 from basic_pitch.source_voice import build_voice
+from basic_pitch.stem_identity import BOWED, STRINGS
 
 _VOLUME = 7
 _LEGATO = 68
@@ -209,7 +217,12 @@ def _backing(references: Sequence[stems.StemReference], stem: str) -> np.ndarray
 
 
 def _voice_track(item: Optional[stems.StemReference], midi: Midi) -> Optional[Track]:
-    """Find the sung line. Other automation, such as a vocal effect's, needs its own sound."""
+    """Find the sung line. Other automation, such as a vocal effect's, needs its own sound.
+
+    A vocal stem without clear singing has no sung line, whatever its track is called.
+    """
+    if item is None or item.sung is False:
+        return None
     for track in _own_tracks(item, midi):
         numbers = {c.number for c in track.control_changes}
         if not track.is_drum and track.program in VOICES and numbers <= {_VOLUME, 11, _LEGATO}:
@@ -255,10 +268,66 @@ def _settle(
     return midi, current
 
 
+def _bowed_audio(item: stems.StemReference) -> np.ndarray:
+    """Return the bowed phrases of a stem, and silence between them."""
+    wave = stems.resample(item.samples, item.rate, ev._RATE)
+    gate = np.zeros(len(wave), dtype=np.float32)
+    for passage in item.passages:
+        if passage.kind == "bowed":
+            gate[round(passage.start * ev._RATE) : round(passage.end * ev._RATE)] = 1
+    return np.asarray(wave * gate)
+
+
+def _choose_strings(
+    midi: Midi, references: Sequence[stems.StemReference], check: MixCheck
+) -> Tuple[Midi, Optional[Dict[str, Any]]]:
+    """Give every track of a bowed line the same sound, even if separation moved it between stems.
+
+    The level of each track follows its own stem, but the sound has to suit all of them.
+    """
+    homes = [(t, item) for item in references for t in _own_tracks(item, midi) if t.name.startswith(BOWED)]
+    if not homes:
+        return midi, None
+    names = [track.name for track, _ in homes]
+    clips = [_bowed_audio(item) for _, item in homes]
+    size = max(len(clip) for clip in clips)
+    recorded = np.sum([np.pad(clip, (0, size - len(clip))) for clip in clips], axis=0)
+
+    def play(*tracks: Track) -> np.ndarray:
+        return stems.resample(play_tracks(midi, tracks, RATE), RATE, ev._RATE)
+
+    def audition(program: int) -> Tuple[Dict[str, Any], List[Track]]:
+        tracks = []
+        for (track, _), clip in zip(homes, clips):
+            candidate = copy(track)
+            candidate.program = program
+            tracks.append(match_expression(candidate, clip, play))
+        scores = compare_voice(recorded, play(*tracks))
+        return {"program": program, "sound": pretty_midi.program_to_instrument_name(program), **scores}, tracks
+
+    with ThreadPoolExecutor(4) as pool:
+        options = [option for option in pool.map(audition, STRINGS) if "tone_db" in option[0]]
+    if not options:
+        return midi, None
+    # The ensemble comes first, so another sound has to be clearly closer.
+    options.sort(key=lambda option: voice_distance(option[0]) + (0.3 if option[0]["program"] != STRINGS[0] else 0.0))
+    before, current, settled = compare_voice(recorded, play(*(t for t, _ in homes))), check.measure(midi), False
+    for trial, tracks in options:
+        trial.update(chosen=False, reason="Less close")
+        if settled:
+            continue
+        option = swap_tracks(midi, names, tracks)
+        reason = _harm(current, check.measure(option))
+        if reason is None:
+            midi, settled = option, True
+        trial.update(chosen=settled, reason=reason or "Closest to the recorded strings")
+    return midi, {"track": names[0], "tracks": names, "before": before, "trials": [t for t, _ in options]}
+
+
 def choose_sounds(
     midi: Midi, references: Sequence[stems.StemReference], check: MixCheck
 ) -> Tuple[Midi, Dict[str, Any], Dict[str, List[Tuple[Dict[str, Any], Track]]]]:
-    """Give the sung line and the drums the General MIDI sounds closest to their stems.
+    """Give the sung line, the strings and the drums the General MIDI sounds closest to their stems.
 
     Notes keep their pitch and time. Velocity, expression, volume and program can change. The
     original sound stays if no other is clearly closer. Also return every option by stem, so a
@@ -282,6 +351,9 @@ def choose_sounds(
         singing: List[_Option] = voices.result() if voices else []
         striking: List[_Option] = kits.result() if kits else []
     report: Dict[str, Any] = {}
+    midi, bowed = _choose_strings(midi, references, check)
+    if bowed:
+        report["strings"] = bowed
     current = check.measure(midi) if singing or striking else {}
 
     if singer and singing:
@@ -369,6 +441,8 @@ def build_source_sounds(
         program = next((p for p in (singer.program, *VOICES) if p not in used), None)
         report["vocals"] = {"track": singer.name}
         try:
+            if item.sung is None:
+                raise ValueError("Nothing could confirm that this stem holds singing")
             if program is None:
                 raise ValueError("Every voice program is in use")
             voice, preset = build_voice(singer, item.samples, item.rate, program)
@@ -386,6 +460,9 @@ def build_source_sounds(
             "sound": "Single hits sampled from the drum stem",
             "program": drummer.program,
         }
+    vocal = by_stem.get("vocals")
+    if vocal is not None and vocal.sung is False:
+        report["vocals"] = {"skipped": "No clear singing in the vocal stem"}
     if not presets:
         return None, report
     write_soundfont(font, "Basic Pitch source sounds", presets)

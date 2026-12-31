@@ -26,6 +26,7 @@ from basic_pitch.performance_texture import perform_texture
 from basic_pitch.performance_timbre import perform_noise, perform_other
 from basic_pitch.performance_vocal_fx import perform_vocal_fx
 from basic_pitch.performance_voice import connect_voice
+from basic_pitch.stem_identity import StemContent, separate_identities
 
 RESOLUTION = 960
 
@@ -39,6 +40,10 @@ _SOURCES = {
     "siren": ("other",),
     "reed": ("other",),
     "sweep": ("other",),
+    "strings": ("other",),
+    "strings_vocals": ("vocals",),
+    "strings_guitar": ("guitar",),
+    "vocals_spill": ("vocals",),
 }
 
 
@@ -141,6 +146,7 @@ def _split_vocals(
     sample_rate: int,
     bpm: float,
     tune_strength: float,
+    unsung: bool = False,
 ) -> Tuple[bool, Dict[str, Dict[str, pretty_midi.Instrument]]]:
     """List ways to play a vocal stem that contains glides, with the best supported first.
 
@@ -148,6 +154,8 @@ def _split_vocals(
     stay in the first route, because they can also belong to a synth lead.
     """
     cuts = {"vocals": _accompaniment(residual, "Vocal cuts", 54, 0.83), "lead": lead}
+    if unsung:
+        return False, {"Glides and vocal cuts": cuts}
     line = refine_singing(source, audio, sample_rate, bpm, tune_strength)
     if line is source and _fragmented(source):
         return False, {"Glides and vocal cuts": cuts}
@@ -167,15 +175,25 @@ def arrange(
     protected: Iterable[str] = (),
     tune_strength: float = 0.45,
     routes: Optional[Dict[str, Dict[str, Dict[str, pretty_midi.Instrument]]]] = None,
+    content: Optional[StemContent] = None,
 ) -> Dict[str, pretty_midi.Instrument]:
     """Return only replacements and extra parts. Never restore notes removed by the sound detector.
 
     If routes is supplied, fill it with other ways to split a stem between parts. Each route maps
     part names to tracks, and the first one is in the returned arrangement. A caller that can
     render audio can play them all and choose the closest.
+
+    The content tells what each stem holds. It keeps a bowed line on one sound when separation
+    moves it between stems, and keeps an instrumental from being sung.
     """
     changes: Dict[str, pretty_midi.Instrument] = {}
     available = (tracks.keys() & audio.keys()) - set(protected)
+    reduced: Dict[str, pretty_midi.Instrument] = {}
+    unsung = content is not None and content.sung is False
+    if content is not None:
+        reduced, moved = separate_identities({key: tracks[key] for key in available}, audio, sample_rate, content)
+        changes.update(moved)
+        tracks = {**tracks, **reduced}
 
     def add(key: str, part: pretty_midi.Instrument) -> None:
         while key in tracks or key in changes:
@@ -216,7 +234,7 @@ def arrange(
             _wide_wheel(lead, bpm)
             add("lead", lead)
             sung, options = _split_vocals(
-                tracks["vocals"], residual, lead, audio["vocals"], sample_rate, bpm, tune_strength
+                tracks["vocals"], residual, lead, audio["vocals"], sample_rate, bpm, tune_strength, unsung
             )
             changes["vocals"] = next(iter(options.values()))["vocals"]
             if routes is not None and len(options) > 1:
@@ -237,7 +255,7 @@ def arrange(
                 vocal = perform_vocal_fx(vocal, audio["vocals"], sample_rate)
                 if vocal is not tracks["vocals"]:
                     _wide_wheel(vocal, bpm)
-            if vocal is tracks["vocals"]:
+            if vocal is tracks["vocals"] and not unsung:
                 vocal = _sing(vocal, audio["vocals"], sample_rate, bpm, tune_strength)
             if vocal is not tracks["vocals"]:
                 changes["vocals"] = vocal
@@ -296,4 +314,6 @@ def arrange(
         plucks = refine_plucks(guitar, audio["guitar"], sample_rate, bpm, other=audio["other"])
         if plucks is not guitar:
             changes["guitar"] = plucks
+    for key, part in reduced.items():
+        changes.setdefault(key, part)
     return changes

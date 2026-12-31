@@ -153,7 +153,7 @@ def test_local_sounds_come_from_midi_and_fall_back_to_general_midi(tmp_path: Pat
     size = min(len(hits), len(recorded))
     drums = beat(4)
     references = [
-        StemReference("vocals", recorded[:size], 44100, ("Vocals",), ("Vocals",)),
+        StemReference("vocals", recorded[:size], 44100, ("Vocals",), ("Vocals",), sung=True),
         StemReference("drums", hits[:size], 44100, ("Drums",), ("Drums",)),
     ]
     midi = song(part, drums)
