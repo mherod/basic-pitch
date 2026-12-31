@@ -120,6 +120,55 @@ def _has_fundamental(audio: np.ndarray, start: float, end: float, pitch: int) ->
     return bool(projection >= 0.08 * np.linalg.norm(clip) * np.sqrt(len(clip)))
 
 
+def _loop_starts(audio: np.ndarray, samples: int) -> Tuple[float, ...]:
+    """Locate complete active-pass boundaries from the recording itself."""
+    win = round(0.05 * SR)
+    frames = len(audio) // win
+    if frames == 0 or len(audio) < 8 * samples:
+        return ()
+    frame_power = np.mean(audio[: frames * win].reshape(frames, win) ** 2, axis=1, dtype=np.float64)
+    active = np.flatnonzero(frame_power >= max(1e-8, 0.01 * float(np.max(frame_power))))
+    if len(active) == 0:
+        return ()
+    first_active = int(active[0]) * win
+    last_active = min(len(audio), int(active[-1] + 1) * win)
+
+    candidates = (
+        0,
+        max(0, first_active - win) % samples,
+        min(len(audio), last_active + 2 * win) % samples,
+        len(audio) % samples,
+    )
+    best_starts: Tuple[float, ...] = ()
+    best_energy = 0.0
+    best_count = 0
+    for offset in dict.fromkeys(candidates):
+        total = (len(audio) - offset) // samples
+        if total < 8:
+            continue
+        powers = [
+            float(np.mean(audio[offset + i * samples : offset + (i + 1) * samples] ** 2, dtype=np.float64))
+            for i in range(total)
+        ]
+        floor = max(1e-8, 0.05 * max(powers))
+        lo, hi = 0, total
+        while lo < hi and powers[lo] < floor:
+            lo += 1
+        while hi > lo and powers[hi - 1] < floor:
+            hi -= 1
+        count = hi - lo
+        if count < 8:
+            continue
+        energy = sum(powers[lo:hi])
+        if energy > best_energy * (1.0 + 1e-4) or (
+            abs(energy - best_energy) <= best_energy * 1e-4 and (best_count == 0 or count < best_count)
+        ):
+            best_energy = energy
+            best_count = count
+            best_starts = tuple((offset + i * samples) / SR for i in range(lo, hi))
+    return best_starts
+
+
 def review_piano_loop(
     events: Sequence[NoteEvent],
     audio: np.ndarray,
@@ -139,21 +188,10 @@ def review_piano_loop(
         return None
     beats, samples, similarity = match
     duration = samples / SR
-    origin = max(0.0, min(e[0] for e in events) - 0.05)
-    origin_sample = round(origin * SR)
-    count = (len(audio) - origin_sample) // samples
+    starts = _loop_starts(audio, samples)
+    count = len(starts)
     if count < 8:
         return None
-    powers = [
-        float(np.mean(audio[origin_sample + i * samples : origin_sample + (i + 1) * samples] ** 2, dtype=np.float64))
-        for i in range(count)
-    ]
-    floor = max(1e-8, 0.01 * max(powers))
-    while count > 0 and powers[count - 1] < floor:
-        count -= 1
-    if count < 8:
-        return None
-    starts = tuple(origin + i * duration for i in range(count))
     anchors = _anchors(events, starts, duration)
     if len({a.pitch % 12 for a in anchors}) < 3 or len({round(a.offset * 4 * bpm / 60) for a in anchors}) < 6:
         return None

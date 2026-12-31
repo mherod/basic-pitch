@@ -19,23 +19,30 @@ TARGET = 60 + 6
 MISSING = 4 * 4.0 + 6 * 0.25 + 0.04
 
 
-def _fixture() -> Tuple[List[NoteEvent], np.ndarray, Dict[str, np.ndarray]]:
-    """Ten identical cycles of diagnostic tones, one dropped decoder event."""
-    audio = np.zeros(40 * SR, dtype=np.float32)
-    times = model_frames_to_time(40 * 87)
+def _fixture(
+    cycles: int = 10,
+    first_offset: float = 0.04,
+    intro_seconds: int = 0,
+    outro_seconds: int = 0,
+) -> Tuple[List[NoteEvent], np.ndarray, Dict[str, np.ndarray]]:
+    """Identical cycles of diagnostic tones, with one dropped decoder event."""
+    total_seconds = intro_seconds + cycles * 4 + outro_seconds
+    audio = np.zeros(total_seconds * SR, dtype=np.float32)
+    times = model_frames_to_time(total_seconds * 87)
     output = {name: np.zeros((len(times), N_FREQ_BINS_NOTES), dtype=np.float32) for name in ("onset", "note")}
     events: List[NoteEvent] = []
     local = np.arange(round(0.18 * SR)) / SR
-    for cycle in range(10):
+    missing_time = intro_seconds + 4 * 4.0 + 6 * 0.25 + first_offset
+    for cycle in range(cycles):
         for step in range(16):
             pitch = 60 + step
-            start = cycle * 4.0 + step * 0.25 + 0.04
+            start = intro_seconds + cycle * 4.0 + step * 0.25 + first_offset
             i = round(start * SR)
             hz = 440 * 2 ** ((pitch - 69) / 12)
             audio[i : i + len(local)] = 0.4 * np.sin(2 * np.pi * hz * local) * np.exp(-9 * local)
             frame = int(np.argmin(np.abs(times - start)))
             output["onset"][frame, pitch - MIDI_OFFSET] = 0.8
-            missing = start == MISSING
+            missing = abs(start - missing_time) < 1e-9
             output["note"][frame : frame + 12, pitch - MIDI_OFFSET] = 0.22 if missing else 0.7
             if not missing:
                 events.append((start, start + 0.14, pitch, 0.7, None))
@@ -102,25 +109,37 @@ def test_repetition_cannot_override_local_evidence(case: str) -> None:
     assert not any(check.applied for check in loop.checks)
 
 
-@pytest.mark.parametrize("passes,outro_seconds", [(8, 0), (10, 0), (10, 20)])
-def test_final_pass_included_when_closing_attacks_are_missing(passes: int, outro_seconds: int) -> None:
-    events, audio, output = _fixture()
-    end_time = passes * 4.0
-    audio = audio[: passes * 4 * SR]
-    frames = int(np.searchsorted(model_frames_to_time(len(output["note"])), end_time)) + 4
-    output = {name: values[:frames] for name, values in output.items()}
-    if outro_seconds:
-        audio = np.concatenate([audio, np.zeros(outro_seconds * SR, dtype=np.float32)])
-        pad = outro_seconds * 87
-        output = {name: np.pad(values, ((0, pad), (0, 0))) for name, values in output.items()}
-    closing = {(passes - 1) * 4.0 + step * 0.25 + 0.04 for step in (14, 15)}
-    events = [e for e in events if e[0] < end_time and not any(abs(e[0] - t) < 1e-6 for t in closing)]
+@pytest.mark.parametrize(
+    "passes,first_offset,intro_seconds,outro_seconds",
+    [
+        (8, 0.04, 0, 0),
+        (8, 0.06, 0, 0),
+        (10, 0.04, 0, 0),
+        (10, 0.06, 0, 20),
+        (8, 0.06, 2, 0),
+        (8, 0.06, 2, 20),
+    ],
+)
+def test_final_pass_included_with_opening_rest_and_missing_closing_attacks(
+    passes: int,
+    first_offset: float,
+    intro_seconds: int,
+    outro_seconds: int,
+) -> None:
+    events, audio, output = _fixture(
+        cycles=passes,
+        first_offset=first_offset,
+        intro_seconds=intro_seconds,
+        outro_seconds=outro_seconds,
+    )
+    closing = {intro_seconds + (passes - 1) * 4.0 + step * 0.25 + first_offset for step in (14, 15)}
+    events = [e for e in events if not any(abs(e[0] - t) < 1e-6 for t in closing)]
     loop = review_piano_loop(events, audio, output, 120, refine=True)
     assert loop is not None and len(loop.starts) == passes
     applied = [(c.pitch, c.start) for c in loop.checks if c.applied]
     assert len(applied) == 3
     for step in (14, 15):
-        expected_start = (passes - 1) * 4.0 + step * 0.25 + 0.04
+        expected_start = intro_seconds + (passes - 1) * 4.0 + step * 0.25 + first_offset
         assert any(pitch == 60 + step and abs(start - expected_start) < 0.015 for pitch, start in applied)
 
 
