@@ -35,8 +35,13 @@ from basic_pitch.commandline_printing import (
 )
 from basic_pitch.constants import AUDIO_SAMPLE_RATE, CONTOURS_BINS_PER_SEMITONE
 from basic_pitch.drums import DrumTranscriptionConfig, transcribe_drums_audio
+from basic_pitch.effect_detection import ISOLATED_CLASSES, detect_isolated_effects, matches_effect
+from basic_pitch.effect_midi import render_effects
+from basic_pitch.effect_samples import EffectClip, save_effect_samples as export_effect_samples
 from basic_pitch.piano_loop import PianoLoop, review_piano_loop
+from basic_pitch.picking import recover_picks
 from basic_pitch.reattacks import check_drum_tempo, join_reattacks
+from basic_pitch.rhythm_review import collapse_composite_hits, resolve_subdivision
 from basic_pitch.riff_review import RiffReview, review_repeats
 from basic_pitch.riffs import find_riffs
 from basic_pitch.tonality import Tonality, estimate_tonality
@@ -189,6 +194,7 @@ class StemTranscriptionResult:
     riffs: Tuple[RiffReview, ...] = ()
     tonality: Optional[Tonality] = None
     piano_loop: Optional[PianoLoop] = None
+    effect_clips: Tuple[EffectClip, ...] = ()
 
 
 def resolve_demucs_device(requested_device: str = "auto") -> str:
@@ -367,6 +373,59 @@ def remove_sound_from_result(
     )
 
 
+def _remove_effect_notes(result: StemTranscriptionResult, clips: Sequence[EffectClip]) -> None:
+    """Remove only the short notes supported by the tagged source, preserving shared channel automation."""
+    removed = {
+        (start, end, pitch)
+        for start, end, pitch, _, _ in result.note_events
+        if any(matches_effect(c, start, end, pitch) for c in clips)
+    }
+    if not removed:
+        return
+    result.note_events = [e for e in result.note_events if (e[0], e[1], e[2]) not in removed]
+    result.instrument.notes = [n for n in result.instrument.notes if (n.start, n.end, n.pitch) not in removed]
+    print(f"Moved {len(removed)} note detections from {result.instrument.name} to effect tracks")
+
+
+def _wheel_active(wheel: Sequence[pretty_midi.PitchBend], start: float, end: float) -> bool:
+    """A new note inherits the most recent wheel setting and every subsequent bend on this channel."""
+    held = next((b.pitch for b in reversed(wheel) if b.time <= start), 0)
+    return bool(held or any(b.pitch and start < b.time < end for b in wheel))
+
+
+def _append_notes(result: StemTranscriptionResult, additions: List[infer.NoteEvent]) -> None:
+    result.note_events.extend(additions)
+    result.instrument.notes.extend(infer.note_events_to_midi(additions).instruments[0].notes)
+    result.instrument.notes.sort(key=lambda n: (n.start, n.pitch))
+
+
+def _restore_picking(
+    results: Mapping[str, StemTranscriptionResult],
+    stems: Mapping[str, np.ndarray],
+    rate: int,
+    tempo: float,
+    profile: StemProfile,
+) -> None:
+    guitar = results["guitar"]
+    wheel = sorted(guitar.instrument.pitch_bends, key=lambda b: b.time)
+    others = [n for name in ("piano", "other") if name in results for n in results[name].instrument.notes]
+    additions = []
+    for event in recover_picks(stems, rate, guitar.note_events, tempo):
+        start, end, pitch, _, _ = event
+        if _wheel_active(wheel, start, end):
+            continue
+        if any(n.start < end and n.end > start and (n.pitch - pitch) % 12 == 0 for n in others):
+            continue
+        additions.append(event)
+    if not additions:
+        return
+    if profile.use_audio_velocity:
+        parts = [stems[name] for name in ("guitar", "piano", "other") if name in stems]
+        additions = infer.apply_audio_velocity(additions, np.sum(parts, axis=0), sample_rate=rate)
+    _append_notes(guitar, additions)
+    print(f"Recovered {len(additions)} guitar attacks supported across stems")
+
+
 def _review_piano(
     result: StemTranscriptionResult,
     audio: np.ndarray,
@@ -397,10 +456,7 @@ def _review_piano(
     wheel = sorted(result.instrument.pitch_bends, key=lambda b: b.time)
     for check in loop.checks:
         if check.applied:
-            # A new note would inherit the channel's wheel. Leave it for review
-            # if there is a bend in progress or one starts during the note.
-            held = next((b.pitch for b in reversed(wheel) if b.time <= check.start), 0)
-            if held or any(b.pitch and check.start < b.time < check.end for b in wheel):
+            if _wheel_active(wheel, check.start, check.end):
                 check = replace(check, applied=False)
             else:
                 additions.append((check.start, check.end, check.pitch, check.onset, None))
@@ -409,9 +465,7 @@ def _review_piano(
     if additions:
         if profile.use_audio_velocity:
             additions = infer.apply_audio_velocity(additions, audio)
-        result.note_events.extend(additions)
-        result.instrument.notes.extend(infer.note_events_to_midi(additions).instruments[0].notes)
-        result.instrument.notes.sort(key=lambda n: (n.start, n.pitch))
+        _append_notes(result, additions)
         print(f"Restored {len(additions)} locally supported attacks across {len(loop.starts)} piano loops")
 
 
@@ -436,6 +490,8 @@ def predict_multitrack(
     refine_riffs: bool = False,
     stem_floor_db: Optional[float] = DEFAULT_STEM_FLOOR_DB,
     refine_reattacks: bool = False,
+    refine_rhythm: bool = False,
+    refine_picking: bool = False,
 ) -> Tuple[Dict[str, StemTranscriptionResult], pretty_midi.PrettyMIDI]:
     """Separate an audio mix into stems and transcribe them into a multi-track MIDI.
 
@@ -453,13 +509,15 @@ def predict_multitrack(
         auto_tempo: Detect BPM automatically from the full mix when ``midi_tempo is None``.
         melodia_trick: Whether to apply the melodia trick during melodic stem decoding.
         pitch_bend_range_semitones: Pitch wheel range in semitones for melodic stems.
-        sound_labels: Particular sounds to find in the full mix, such as ``airhorn``. Each gets its own track.
+        sound_labels: Find ``airhorn`` in the mix or ``whinny`` and ``telephone`` on isolated stems.
         sound_event_model: Optional loaded model for ``sound_labels``. Loaded on demand when omitted.
         auto_tune_strength: Optional pitch stabilisation for monophonic stems, from 0 (off) to 1.
         review_riffs: Group similar passages and expose discrepancies on each melodic result.
         refine_riffs: Correct short pitch errors and recover piano attacks when repeats and local audio agree.
         stem_floor_db: Minimum melodic level in dB relative to the strongest stem. None disables this floor.
         refine_reattacks: Join false retriggers inside a measured pulse on polyphonic stems.
+        refine_rhythm: Check automatic tempo and merge duplicate labels on recurring composite drum hits.
+        refine_picking: Recover locally supported missing attacks in repeated guitar runs.
 
     Returns:
         Tuple of ``(results_by_stem, merged_multitrack_midi)``. Detected sounds are included under their label.
@@ -471,7 +529,10 @@ def predict_multitrack(
     model = model_or_model_path if isinstance(model_or_model_path, Model) else Model(model_or_model_path)
 
     detect_tempo = midi_tempo is None and auto_tempo
-    if detect_tempo or sound_labels or auto_tune_strength:
+    sound_labels = tuple(dict.fromkeys(sound_labels))
+    isolated = [label for label in sound_labels if label in ISOLATED_CLASSES]
+    mix_labels = [label for label in sound_labels if label not in ISOLATED_CLASSES]
+    if detect_tempo or mix_labels or auto_tune_strength:
         mix_audio, _ = librosa.load(str(audio_path), sr=AUDIO_SAMPLE_RATE, mono=True)
     tonality = estimate_tonality(mix_audio, AUDIO_SAMPLE_RATE) if auto_tune_strength else None
     if tonality:
@@ -479,12 +540,12 @@ def predict_multitrack(
 
     results: Dict[str, StemTranscriptionResult] = {}
     sound_events: List[SoundEvent] = []
-    if sound_labels:
+    if sound_labels and sound_event_model is None:
+        sound_event_model = SoundEventModel()
+    if mix_labels and sound_event_model is not None:
         # The full mix comes first because separation can split one sound across several stems.
-        print(f"Listening for sounds: {', '.join(sound_labels)}...")
-        sound_events = detect_sound_events(
-            mix_audio, AUDIO_SAMPLE_RATE, sound_event_model or SoundEventModel(), sound_labels
-        )
+        print(f"Listening for sounds: {', '.join(mix_labels)}...")
+        sound_events = detect_sound_events(mix_audio, AUDIO_SAMPLE_RATE, sound_event_model, mix_labels)
 
     if midi_tempo is not None:
         resolved_tempo = float(midi_tempo)
@@ -506,9 +567,26 @@ def predict_multitrack(
     if detect_tempo:
         if refine_reattacks and "drums" in stems_audio:
             resolved_tempo = check_drum_tempo(stems_audio["drums"], stems_sr, resolved_tempo)
+        if refine_rhythm and "drums" in stems_audio:
+            resolved_tempo = resolve_subdivision(stems_audio["drums"], stems_sr, resolved_tempo)
         print(f"Detected tempo: {resolved_tempo:.1f} BPM")
 
-    for label in sound_labels:
+    if set(sound_labels).intersection(stems_audio):
+        raise ValueError("An input stem already has the name of a requested effect track")
+    clips: List[EffectClip] = []
+    if isolated and sound_event_model is not None:
+        clips = detect_isolated_effects(stems_audio, stems_sr, isolated, sound_event_model)
+        for label in isolated:
+            found = tuple(c for c in clips if c.label == label)
+            instrument = render_effects(label, found)
+            print(f"Found {len(found)} {label} event(s) in isolated stems")
+            results[label] = StemTranscriptionResult(
+                stem_name=label,
+                instrument=instrument,
+                note_events=[(n.start, n.end, n.pitch, n.velocity / 127.0, None) for n in instrument.notes],
+                effect_clips=found,
+            )
+    for label in mix_labels:
         events = [event for event in sound_events if event.label == label]
         if SOUND_CLASSES[label].find_repeats and SOUND_STEM in stems_audio:
             events = add_repeats_from_stem(stems_audio[SOUND_STEM], stems_sr, events)
@@ -533,6 +611,9 @@ def predict_multitrack(
                 continue
             print("Transcribing drums stem (GM Channel 10)...")
             drum_inst = transcribe_drums_audio(stem_wave, sample_rate=stems_sr, config=drum_config)
+            if refine_rhythm:
+                removed = collapse_composite_hits(drum_inst, stem_wave, stems_sr)
+                print(f"Removed {removed} duplicate labels from composite drum hits")
             drum_events: List[infer.NoteEvent] = [
                 (n.start, n.end, n.pitch, n.velocity / 127.0, None) for n in drum_inst.notes
             ]
@@ -605,6 +686,9 @@ def predict_multitrack(
             model_output=model_output,
         )
 
+    for source in sorted({c.stem for c in clips}):
+        _remove_effect_notes(results[source], [c for c in clips if c.stem == source])
+
     if sound_events and SOUND_STEM in results:
         before = len(results[SOUND_STEM].instrument.notes)
         results[SOUND_STEM] = remove_sound_from_result(results[SOUND_STEM], sound_events)
@@ -641,6 +725,8 @@ def predict_multitrack(
                 pitch_bend_range_semitones=pitch_bend_range_semitones,
                 reset_pitch_bends=bool(stem_profile and stem_profile.reset_pitch_bends),
             ).instruments[0]
+    if refine_picking and "guitar" in results and not profiles["guitar"].monophonic:
+        _restore_picking(results, stems_audio, stems_sr, resolved_tempo, profiles["guitar"])
     merged_midi = merge_stem_instruments(list(results.values()), midi_tempo=resolved_tempo)
     return results, merged_midi
 
@@ -670,9 +756,15 @@ def predict_multitrack_and_save(
     refine_riffs: bool = False,
     stem_floor_db: Optional[float] = DEFAULT_STEM_FLOOR_DB,
     refine_reattacks: bool = False,
+    refine_rhythm: bool = False,
+    refine_picking: bool = False,
+    save_effect_samples: bool = False,
 ) -> None:
     """Run multi-track stem transcription for each input audio file and save outputs."""
     out_dir = pathlib.Path(output_directory)
+    sound_labels = tuple(dict.fromkeys(sound_labels))
+    if save_effect_samples and not set(sound_labels).intersection(ISOLATED_CLASSES):
+        raise ValueError("Sample export requires telephone or whinny detection")
     model = model_or_model_path if isinstance(model_or_model_path, Model) else Model(model_or_model_path)
     sound_event_model = SoundEventModel() if sound_labels else None
 
@@ -680,6 +772,9 @@ def predict_multitrack_and_save(
         print("")
         basename, _ = os.path.splitext(os.path.basename(str(audio_path)))
         review_path = out_dir / f"{basename}_riffs.json"
+        sample_dir = out_dir / f"{basename}_effects"
+        if save_effect_samples and sample_dir.exists():
+            raise FileExistsError(f"Effect bank already exists: {sample_dir}")
         if (review_riffs or refine_riffs) and review_path.exists() and not overwrite:
             raise IOError(f"  🚨 {review_path} already exists and would be overwritten.")
         stem_results, merged_midi = predict_multitrack(
@@ -701,6 +796,8 @@ def predict_multitrack_and_save(
             refine_riffs=refine_riffs,
             stem_floor_db=stem_floor_db,
             refine_reattacks=refine_reattacks,
+            refine_rhythm=refine_rhythm,
+            refine_picking=refine_picking,
         )
 
         if save_midi:
@@ -711,6 +808,12 @@ def predict_multitrack_and_save(
             except Exception as e:
                 failed_to_save(OutputExtensions.MIDI.name, midi_path)
                 raise e
+
+        if save_effect_samples:
+            clips = [clip for result in stem_results.values() for clip in result.effect_clips]
+            if clips:
+                export_effect_samples(sample_dir, clips, float(merged_midi.get_tempo_changes()[1][0]))
+                print(f"Saved {len(clips)} effect samples to {sample_dir}")
 
         if review_riffs or refine_riffs:
             groups = [asdict(group) for result in stem_results.values() for group in result.riffs]
@@ -766,12 +869,16 @@ def predict_multitrack_and_save(
                 sound_events_path = out_dir / f"{basename}_sound_events.csv"
                 if sound_events_path.exists() and not overwrite:
                     raise IOError(f"  🚨 {sound_events_path} already exists and would be overwritten.")
-                save_sound_events(
-                    sorted(
-                        SoundEvent(start, end, label, confidence)
-                        for label in sound_labels
-                        for start, end, _, confidence, _ in stem_results[label].note_events
-                    ),
-                    sound_events_path,
+                detected = [
+                    SoundEvent(c.start, c.end, c.label, c.confidence)
+                    for result in stem_results.values()
+                    for c in result.effect_clips
+                ]
+                detected.extend(
+                    SoundEvent(start, end, label, confidence)
+                    for label in sound_labels
+                    if label not in ISOLATED_CLASSES
+                    for start, end, _, confidence, _ in stem_results[label].note_events
                 )
+                save_sound_events(sorted(detected), sound_events_path)
                 file_saved_confirmation(OutputExtensions.NOTE_EVENTS.name, sound_events_path)

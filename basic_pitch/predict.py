@@ -27,6 +27,7 @@ from basic_pitch import (
     build_icassp_2022_model_path,
 )
 from basic_pitch.inference import Model
+from basic_pitch.effect_detection import ISOLATED_CLASSES
 from basic_pitch.sound_events import SOUND_CLASSES
 
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
@@ -241,10 +242,25 @@ def main() -> None:
     parser.add_argument(
         "--detect-sound",
         action="append",
-        choices=sorted(SOUND_CLASSES),
+        choices=sorted(set(SOUND_CLASSES) | set(ISOLATED_CLASSES)),
         default=[],
-        help="Find a particular sound in the full mix and give it its own MIDI track. Repeat for more sounds. "
+        help="Find a sound in the mix or isolated stems and give it a MIDI track. Repeat for more sounds. "
         "Requires --separate-stems or --stems-dir. Downloads a 16 MB model on first use.",
+    )
+    parser.add_argument(
+        "--save-effect-samples",
+        action="store_true",
+        help="Save detected telephone and whinny audio with matching sampler MIDI, WAVs, SFZ and SoundFont.",
+    )
+    parser.add_argument(
+        "--refine-picking",
+        action="store_true",
+        help="Recover missed guitar attacks when repeated runs agree across separated stems.",
+    )
+    parser.add_argument(
+        "--refine-rhythm",
+        action="store_true",
+        help="Check automatic tempo against subdivisions and collapse repeated composite drum triggers.",
     )
     parser.add_argument(
         "--overwrite",
@@ -277,6 +293,12 @@ def main() -> None:
         parser.error("Riff analysis requires --separate-stems or --stems-dir")
     if args.detect_sound and not (args.separate_stems or args.stems_dir):
         parser.error("--detect-sound requires --separate-stems or --stems-dir")
+    if args.save_effect_samples and not set(args.detect_sound).intersection(ISOLATED_CLASSES):
+        parser.error("--save-effect-samples requires --detect-sound telephone or --detect-sound whinny")
+    if args.refine_rhythm and not (args.separate_stems or args.stems_dir):
+        parser.error("--refine-rhythm requires --separate-stems or --stems-dir")
+    if args.refine_picking and not (args.separate_stems or args.stems_dir):
+        parser.error("--refine-picking requires --separate-stems or --stems-dir")
     if (args.auto_tune or args.tune_strength is not None) and not (args.separate_stems or args.stems_dir):
         parser.error("--auto-tune requires --separate-stems or --stems-dir")
     if args.tune_strength is not None and not 0 <= args.tune_strength <= 1:
@@ -341,6 +363,9 @@ def main() -> None:
                 refine_riffs=args.refine_riffs,
                 stem_floor_db=None if args.no_stem_floor else stem_floor,
                 refine_reattacks=args.refine_reattacks,
+                refine_rhythm=args.refine_rhythm,
+                refine_picking=args.refine_picking,
+                save_effect_samples=args.save_effect_samples,
             )
         else:
             predict_and_save(

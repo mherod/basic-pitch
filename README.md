@@ -122,7 +122,7 @@ With `--save-note-events`, the start, end and confidence of each sound are also 
 
 MIDI has no airhorn instrument, so the track imitates one: short brass hits in octaves that start high, slide down quickly and then stop dead. The instrument is Synth Brass 1 (program 62), and how close it sounds depends on what plays the file. For a real airhorn, put a sampler on the `Airhorn` track.
 
-Current limits:
+Airhorn limitations
 
 - The model needs about a second of sound, so it misses quick stabs by itself. When it is at least 80% confident about one airhorn, the start of that blast is used to find every repeat of the same sample, first in the full mix and then in the vocal stem. Stabs in a song with no long, clear blast are still missed.
 - An airhorn buried under other instruments, or a different airhorn sample from the clearest one, can be missed.
@@ -130,6 +130,33 @@ Current limits:
 - Accuracy has not been measured across a wide set of recordings.
 - The notes always use the same pitch and slide, whatever the airhorn in the recording sounds like. Notes are cut to half a second at most. The CSV keeps the real length.
 - Any `Vocals` note that starts during an airhorn, or within 0.05 seconds of one, is removed, including real singing. False notes on other tracks are not removed.
+
+#### Separate a ringing telephone or horse whinny from the instruments
+
+```sh
+basic-pitch --model-serialization onnx --separate-stems --demucs-model htdemucs_6s \
+  --detect-sound telephone --detect-sound whinny --save-note-events --save-effect-samples \
+  output song.wav
+```
+
+The detector checks the **vocals** and **other** stems. It uses the strongest classifier
+windows to locate bursts, then checks for shorter copies of a distinctive attack in the
+same stem. Each occurrence ends when its own audio fades. A sound that spans both stems
+gets one cue. Only notes inside the detected event with matching pitch evidence on its
+source stem are removed. Separation can still leave traces on other tracks.
+
+The main MIDI uses dedicated tracks with pitch bends and expression derived from the recording.
+Keep the pitch-bend sensitivity messages when importing these parts. The sound events CSV
+counts each occurrence once even when a whinny has a lower partial on a second MIDI note.
+Scores describe classifier evidence or waveform similarity to a detected example.
+
+For sampled playback, import `<name>_effects/Effects.mid` on a sampler loaded with
+`Effects.sf2` (bank 0, preset 0) or `Effects.sfz`. Mute the corresponding effect tracks
+on the main MIDI to avoid playing both versions. The bank contains only the detected
+telephone and whinny sounds. Keep the `Samples` folder next to the SFZ. The cue sheet
+maps each key to its stem, start, end and audio file. Each occurrence gets a separate key,
+up to 128. Empty detections create no bank. Use a new directory for another export, since
+even `--overwrite` leaves existing sample folders intact.
 
 ### Default Per-Stem Profiles (Fork)
 
@@ -159,7 +186,10 @@ All upstream flags remain unchanged. This fork adds:
 | `--save-stems` | flag | `False` | Save separated stereo stem WAVs to `<output_dir>/<name>_stems/`. |
 | `--save-stem-midis` | flag | `False` | Also save individual `<name>_<stem>_basic_pitch.mid` files. |
 | `--no-drums` | flag | `False` | Omit the GM Channel 10 drum track in multi-track mode. |
-| `--detect-sound` | `airhorn` (repeatable) | none | Give a particular sound its own track in multi-track mode. |
+| `--detect-sound` | `airhorn`, `telephone`, `whinny` (repeatable) | none | Give each detected sound its own MIDI track. |
+| `--save-effect-samples` | flag | off | Export detected telephone and whinny clips with sampler MIDI, WAV, SFZ, SF2 and CSV files. |
+| `--refine-rhythm` | flag | off | Check automatic tempo against syncopated drums and collapse duplicate labels on recurring drum samples. |
+| `--refine-picking` | flag | off | Check for missing sixteenth-note guitar attacks across stems. |
 | `--auto-tempo` | flag | `False`\* | Estimate BPM automatically via `librosa.beat.beat_track`. (\*Enabled automatically in multi-track mode unless `--midi-tempo` is explicitly set.) |
 | `--auto-tune` | flag | off | Estimate the mix tuning and key, then gently steady pitch bends on monophonic stems. Requires `--separate-stems` or `--stems-dir`. |
 | `--tune-strength` | 0–1 | 0.45 with auto-tune | Set the amount directly. Zero disables correction. |
@@ -174,6 +204,27 @@ All upstream flags remain unchanged. This fork adds:
 | `--smooth-pitch-bends` | flag | `False` | Apply parabolic sub-bin contour interpolation, smoothing, and end-of-note zero pitch-bend reset. |
 | `--pitch-bend-range` | int (semitones) | `2` | MIDI pitch wheel range; emits RPN `0,0` Pitch Bend Sensitivity CCs when `!= 2`. |
 | `--overwrite` | flag | `False` | Overwrite existing output files instead of raising `IOError`. |
+
+### Check syncopated drums and rapid picking
+
+```sh
+basic-pitch --model-serialization onnx --stems-dir song_stems \
+  --refine-rhythm --refine-picking --save-stem-midis output song.wav
+```
+
+`--refine-rhythm` checks for a repeated 3+3+2 pattern when the tempo tracker may have
+followed the dotted pulse. It changes automatic tempo only when a faster eighth-note grid
+fits the drum attacks much better. An explicit `--midi-tempo` takes precedence.
+When most kicks coincide with a snare and sometimes a closed hat, the decoder also checks
+whether the same waveform and transient recur together. A confirmed composite hit keeps
+one kick trigger. Leave this option off if you want separate layered GM sounds.
+
+`--refine-picking` requires a guitar stem and at least one of piano or other. It checks the
+combined waveform for missing attacks in repeated picked runs. Matching passages, local
+onsets and pitch support are all required. Existing notes, octave doubling and active pitch
+bends can veto a proposed addition. Use `htdemucs_6s` when separating the recording yourself.
+Both refinements are also available as `refine_rhythm=True` and `refine_picking=True` in
+`predict_multitrack`. Isolated results expose `effect_clips` for custom samplers.
 
 ### Reduce stem leakage and false attacks
 
