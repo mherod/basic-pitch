@@ -22,6 +22,7 @@ from basic_pitch.performance_reed import remove_reed_bleed, separate_reed
 from basic_pitch.performance_resonance import separate_resonance
 from basic_pitch.performance_singing import refine_singing
 from basic_pitch.performance_siren import perform_siren
+from basic_pitch.performance_slides import perform_slides
 from basic_pitch.performance_texture import perform_texture
 from basic_pitch.performance_timbre import perform_noise, perform_other
 from basic_pitch.performance_vocal_fx import perform_vocal_fx
@@ -220,6 +221,10 @@ def arrange(
         bass = perform_bass(tracks["bass"], audio["bass"], sample_rate)
         if bass is tracks["bass"]:
             bass = stabilize_bass(bass, audio["bass"], sample_rate)
+        slid = perform_slides(bass, audio["bass"], sample_rate)
+        if slid is not bass:
+            bass = slid
+            _wide_wheel(bass, bpm)
         if bass is not tracks["bass"] and bass.notes:
             changes["bass"] = bass
 
