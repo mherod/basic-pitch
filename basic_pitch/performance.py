@@ -9,6 +9,7 @@ import pretty_midi
 
 from basic_pitch.constants import CONTOURS_BINS_PER_SEMITONE
 from basic_pitch.note_creation import NoteEvent
+from basic_pitch.performance_backing import refine_backing
 from basic_pitch.performance_bass_octaves import stabilize_bass
 from basic_pitch.performance_brass import perform_brass
 from basic_pitch.performance_chords import perform_chords, separate_ringing
@@ -16,8 +17,10 @@ from basic_pitch.performance_drums import perform_drums, trim_drum_tails
 from basic_pitch.performance_horn import perform_horn
 from basic_pitch.performance_overtones import perform_overtones
 from basic_pitch.performance_pitch import perform_bass, perform_lead
+from basic_pitch.performance_plucks import refine_plucks
 from basic_pitch.performance_reed import remove_reed_bleed, separate_reed
 from basic_pitch.performance_resonance import separate_resonance
+from basic_pitch.performance_singing import refine_singing
 from basic_pitch.performance_siren import perform_siren
 from basic_pitch.performance_texture import perform_texture
 from basic_pitch.performance_timbre import perform_noise, perform_other
@@ -80,6 +83,7 @@ def arrange(
     sample_rate: int,
     bpm: float,
     protected: Iterable[str] = (),
+    tune_strength: float = 0.45,
 ) -> Dict[str, pretty_midi.Instrument]:
     """Return only replacements and extra parts. Never restore notes removed by the sound detector."""
     changes: Dict[str, pretty_midi.Instrument] = {}
@@ -136,6 +140,8 @@ def arrange(
                 vocal = perform_vocal_fx(vocal, audio["vocals"], sample_rate)
                 if vocal is not tracks["vocals"]:
                     _wide_wheel(vocal, bpm)
+            if vocal is tracks["vocals"]:
+                vocal = refine_singing(vocal, audio["vocals"], sample_rate, bpm, tune_strength)
             if vocal is not tracks["vocals"]:
                 changes["vocals"] = vocal
 
@@ -181,10 +187,16 @@ def arrange(
                     cleaned = remove_reed_bleed(guitar, reed, audio["guitar"], audio["other"], sample_rate)
                     if cleaned is not guitar:
                         changes["guitar"] = cleaned
+            other = refine_backing(other, audio["other"], sample_rate, bpm)
         if other is not tracks["other"]:
             changes["other"] = other
         if effects and effects.notes:
             if effects.pitch_bends:
                 _wide_wheel(effects, bpm)
             add("sweep", effects)
+    if "guitar" in available and "other" in available:
+        guitar = changes.get("guitar", tracks["guitar"])
+        plucks = refine_plucks(guitar, audio["guitar"], sample_rate, bpm, other=audio["other"])
+        if plucks is not guitar:
+            changes["guitar"] = plucks
     return changes

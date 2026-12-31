@@ -133,6 +133,11 @@ gentle tuning, repeated phrase checks, reattack, picking and rhythm refinement. 
   dominates, the isolated bass envelope controls note starts and releases. For a
   nearly pure bass tone in the octave above, the fork uses the low register of the
   GM ocarina to keep the bass soft while preserving its notes and bends.
+- If the vocal melody breaks into many short notes, the fork follows the singer's
+  harmonics across those splits. It keeps repeated syllables where the level dips,
+  allows for the soft attack of the GM voice and follows the recording with CC11.
+  `--tune-strength` controls how much of the measured pitch variation remains.
+  When the audio and MIDI disagree too often, the original part stays in place.
 - Changes in the noise spectrum and the rate of repeated pulses can produce separate
   effects tracks. Instrument choices are estimates. Check these tracks by ear.
 - When swelling low notes dominate the guitar stem, the fork groups their harmonics
@@ -142,6 +147,10 @@ gentle tuning, repeated phrase checks, reattack, picking and rhythm refinement. 
 - For repeated piano and guitar chords, the fork checks whether a high note has a
   fresh attack or is part of a fading chord. It gives long, filtered guitar tones
   a separate track so their pitch and brightness can move independently.
+- For short plucked parts with upper harmonics leaking from the backing, the
+  fork compares triplets with straight sixteenths. It moves only clear attacks
+  already close to the stronger pulse. On dense string parts it joins splits
+  where the pitch continues uninterrupted and uses a faster string attack.
 - When the same tone continues across many apparent attacks, the fork can play
   the backing part with soft strings and MIDI expression (CC11). For short vocal
   effects, it checks whether jumps between overtones come from one sliding voice.

@@ -763,6 +763,7 @@ def predict_multitrack(
             stems_sr,
             resolved_tempo,
             protected,
+            tune_strength=auto_tune_strength,
         )
         if on_first_pass is not None:
             from copy import deepcopy
