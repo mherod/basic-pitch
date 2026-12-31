@@ -498,6 +498,7 @@ def predict_multitrack(
     refine_picking: bool = False,
     performance: bool = False,
     on_first_pass: Optional[Callable[[pretty_midi.PrettyMIDI], None]] = None,
+    on_reference: Optional[Callable[[str, np.ndarray, int], None]] = None,
 ) -> Tuple[Dict[str, StemTranscriptionResult], pretty_midi.PrettyMIDI]:
     """Separate an audio mix into stems and transcribe them into a multi-track MIDI.
 
@@ -528,6 +529,8 @@ def predict_multitrack(
             glides, bass, percussion and transitions for high-resolution General MIDI playback.
         on_first_pass: In performance mode, receive a snapshot before melodic arrangement
             with the same refined bass and drums as the final mix.
+        on_reference: Receive comparable melodic stems (track name, mono audio, rate)
+            in performance mode. The callback must treat the samples as read-only.
 
     Returns:
         Tuple of ``(results_by_stem, merged_multitrack_midi)``. Detected sounds are included under their label.
@@ -774,6 +777,16 @@ def predict_multitrack(
                 for name, part in results.items()
             ]
             on_first_pass(deepcopy(merge_stem_instruments(first, resolved_tempo, resolution=resolution)))
+        if on_reference is not None:
+            # Exclude reassigned effects and parts split across instruments.
+            # Comparing a residual line to the whole stem would report false gaps.
+            for key in ("vocals", "guitar", "piano"):
+                if key not in stems_audio or key not in results or key in protected:
+                    continue
+                original = results[key].instrument
+                final = changes.get(key, original)
+                if original.notes and final.notes and original.name == final.name:
+                    on_reference(original.name, stems_audio[key], stems_sr)
         for name, part in changes.items():
             played_notes = performance_events(part)
             result = results.get(name, StemTranscriptionResult(name, part, [], tonality=tonality))
@@ -881,6 +894,11 @@ def predict_multitrack_and_save(
         if not performance_package and (review_riffs or refine_riffs) and review_path.exists() and not overwrite:
             raise IOError(f"  🚨 {review_path} already exists and would be overwritten.")
         first_pass: List[pretty_midi.PrettyMIDI] = []
+        references: Dict[str, Tuple[np.ndarray, int]] = {}
+
+        def remember(name: str, samples: np.ndarray, rate: int) -> None:
+            references[name] = (samples, rate)
+
         stem_results, merged_midi = predict_multitrack(
             pathlib.Path(audio_path),
             model_or_model_path=model,
@@ -904,6 +922,7 @@ def predict_multitrack_and_save(
             refine_picking=refine_picking,
             performance=performance,
             on_first_pass=first_pass.append if performance_package else None,
+            on_reference=remember if performance_package else None,
         )
 
         if save_midi and not performance_package:
@@ -933,6 +952,7 @@ def predict_multitrack_and_save(
                 sonify_midi,
                 overwrite,
                 _detected_sounds(stem_results, sound_labels) if sound_labels else None,
+                references=references,
             )
             continue
 

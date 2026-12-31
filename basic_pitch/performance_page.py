@@ -4,15 +4,17 @@ from html import escape
 from pathlib import Path
 import re
 from string import Template
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
-def _cue(start: float, tracks: str) -> str:
+def _cue(start: float, tracks: str, duration: Optional[float] = None, part: str = "") -> str:
     minutes, tenths = divmod(round(start * 10), 600)
     label = f"{minutes}:{tenths / 10:04.1f}"
+    window = f' data-duration="{float(duration)}"' if duration is not None else ""
+    title = f"<em>{escape(part)}</em>" if part else ""
     return (
-        f'<button data-time="{start}" aria-current="false"><b>▶ &nbsp;{label}</b>'
-        f'<span>{escape(tracks or "First passage")}</span></button>'
+        f'<button data-time="{start}"{window} aria-current="false"><b>▶ &nbsp;{label}</b>'
+        f'<span>{title}{escape(tracks or "First passage")}</span></button>'
     )
 
 
@@ -26,7 +28,61 @@ def _row(name: str, track: Dict[str, Any]) -> str:
     return f"<tr><th scope='row'>{escape(name)}</th><td>{left}</td><td>{right}</td><td>{status}</td></tr>"
 
 
-def write_review_page(output: Path, title: str, review: Dict[str, Any]) -> None:
+def _metric(key: str, value: Optional[float]) -> str:
+    if value is None:
+        return '<span aria-label="Insufficient signal">—</span>'
+    if key == "lag_ms":
+        ms = round(value)
+        if not ms:
+            return "0 ms"
+        return f"{abs(ms)} ms {'late' if ms > 0 else 'early'}"
+    return f"{value:.0%}" if key == "coverage" else f"{value:.2f}"
+
+
+def _metrics(name: str, comparison: Dict[str, Any]) -> str:
+    rows = []
+    for key, label in (
+        ("lag_ms", "Attack offset"),
+        ("timing", "Attack match"),
+        ("pitch", "Pitch match"),
+        ("coverage", "Sound coverage"),
+    ):
+        left = _metric(key, comparison["before"].get(key))
+        right = _metric(key, comparison["after"].get(key))
+        rows.append(f"<tr><th scope='row'>{label}</th><td>{left}</td><td>{right}</td></tr>")
+    return (
+        f'<table aria-label="{escape(name)} compared with the recording">'
+        f"<thead><tr><th>{escape(name)}</th><th>A · First pass</th><th>B · Final</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
+    )
+
+
+def _evaluation(data: Dict[str, Any]) -> str:
+    issues = "".join(
+        _cue(float(issue["start"]), issue["reason"], issue["duration"], issue["part"]) for issue in data["issues"][:5]
+    )
+    if not issues:
+        issues = "<p>No passages flagged. Subtle differences may still be audible.</p>"
+    parts = "".join(
+        f"<details><summary>{escape(part)}</summary>{_metrics(part, comparison)}</details>"
+        for part, comparison in data.get("parts", {}).items()
+    )
+    return f"""
+<div class="grid evaluation">
+<section class="cues"><h2>Passages to check</h2>
+{issues}
+<p>These are listening suggestions. Instrument sounds and mix levels can affect the results.</p>
+</section>
+<section><h2>Compared with the recording</h2>
+{_metrics("Full mix", data)}
+<p>Attack and pitch matches range from 0 to 1. Higher means closer to the recording.
+The pitch check treats notes an octave apart as equivalent. Coverage shows how often the MIDI plays
+when the recording has sound. A dash means there was too little evidence.</p>
+{parts}
+</section></div>"""
+
+
+def write_review_page(output: Path, title: str, review: Dict[str, Any], *, local_source: bool = False) -> None:
     """Keep user-supplied strings in escaped text nodes and all media URLs relative."""
     tracks = review["tracks"]
     notes = sum(part["after"]["notes"] for part in tracks.values() if part["after"])
@@ -35,6 +91,13 @@ def write_review_page(output: Path, title: str, review: Dict[str, Any]) -> None:
         bpm=f'{review["bpm"]:.6g}',
         notes=f"{notes:,}",
         heading="Jump to a change" if review["changed"] else "Both versions match",
+        source_tab='<button aria-pressed="false" aria-controls="source">Original</button>' if local_source else "",
+        source_audio=(
+            '<audio id="source" aria-label="Original" controls hidden preload="metadata" src="source.mp3"></audio>'
+            if local_source
+            else ""
+        ),
+        evaluation=_evaluation(review["evaluation"]) if review.get("evaluation") else "",
         duration=float(review["duration"]),
         cues="".join(_cue(float(c["start"]), ", ".join(c["tracks"])) for c in review["cues"]),
         rows="".join(_row(name, track) for name, track in tracks.items()),
@@ -58,7 +121,7 @@ strong {letter-spacing:.13em; text-transform:uppercase}
 strong::before {content:'▂▅▇▄▆▂'; margin-right:12px; color:#087969}
 h1 {font-size:clamp(1.6rem,4vw,2.7rem); line-height:1.13; letter-spacing:-.04em; margin:22px 0 28px}
 h2 {font-size:1.1rem; letter-spacing:-.02em; margin:0 0 12px}
-h1,button,th {overflow-wrap:anywhere}
+h1,button,th,summary {overflow-wrap:anywhere}
 a {color:#076759; text-underline-offset:4px}
 a:hover {text-decoration-thickness:2px}
 .player {background:#17242c; color:white; padding:20px; border-radius:18px; color-scheme:dark}
@@ -70,7 +133,18 @@ button {font:inherit; color:inherit; background:transparent; border:0; cursor:po
 audio {margin-top:15px; width:100%; vertical-align:middle}
 p {margin:12px 0 0; color:#c5d3d8; font-size:.86rem}
 section {margin-top:28px}
-.grid {display:grid; grid-template-columns:1fr 1.15fr; gap:32px}
+.grid {display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.15fr); gap:32px}
+.evaluation {border-bottom:1px solid #cad0cb; padding-bottom:22px}
+.evaluation p {color:#526267; font-size:.83rem}
+.evaluation em {display:block; font-style:normal; font-weight:650}
+.repeat {display:flex; gap:8px; align-items:center; margin-top:12px; font-size:.88rem; cursor:pointer}
+.repeat input {margin:0; width:16px; height:16px; accent-color:#acedd7}
+.repeat span {color:#acedd7; font-variant-numeric:tabular-nums}
+.evaluation td:last-child {color:#096859; font-weight:700}
+.evaluation summary {padding:10px 0; cursor:pointer; color:#076759; font-size:.9rem; font-weight:600}
+.evaluation details {border-top:1px solid #d7dcd7}
+.evaluation details:first-of-type {margin-top:14px}
+.evaluation details[open] {padding-bottom:12px}
 .cues button {display:grid; grid-template-columns:6.3em 1fr; width:100%; font-size:.9rem;
   border-radius:8px; padding:12px 8px; align-items:baseline}
 .cues b {color:#096859}
@@ -84,8 +158,9 @@ nav {margin-top:32px; border-top:1px solid #cad0cb; padding-top:18px; font-size:
 nav a:first-child {font-weight:700}
 @media (max-width:700px) {
   .grid {display:block}
-  .tabs button {font-size:.84rem; padding:12px 8px}
   .player {padding:14px}
+  .tabs {gap:3px; justify-content:space-between}
+  .tabs button {font-size:.84rem; padding:12px 5px}
 }
 </style></head>
 <body><main>
@@ -95,12 +170,16 @@ nav a:first-child {font-weight:700}
 <div class="tabs">
 <button aria-pressed="false" aria-controls="before">A &nbsp; First pass</button>
 <button aria-pressed="true" aria-controls="after">B &nbsp; Performance</button>
+$source_tab
 </div>
 <audio id="before" aria-label="First pass" controls hidden preload="metadata" src="before.mp3"></audio>
 <audio id="after" aria-label="Performance" controls preload="metadata" src="performance.mp3"></audio>
-<p>Switch versions at the same point in the song. Both use the same bass and drums.</p>
-<p role="alert" hidden>Playback failed. Extract the entire ZIP and open index.html in your browser.</p>
+$source_audio
+<label class="repeat"><input type="checkbox" id="repeat">Repeat selected passage <span id="selected"></span></label>
+<p>Switch versions at the same point in the song. A and B share the same bass and drums.</p>
+<p role="alert" hidden>Playback failed. Keep the audio files beside this page and extract the entire ZIP if needed.</p>
 </section>
+$evaluation
 <div class="grid"><section class="cues">
 <h2>$heading</h2>
 $cues
@@ -119,11 +198,15 @@ $cues
 const tabs = document.querySelectorAll('.tabs button');
 const cues = document.querySelectorAll('[data-time]');
 const warning = document.querySelector('[role=alert]');
+const repeat = document.getElementById('repeat');
+const selected = document.getElementById('selected');
+let passage = null;
 let active = document.getElementById('after');
 function highlight() {
   for (const cue of cues) {
     const offset = active.currentTime - Number(cue.dataset.time);
-    cue.setAttribute('aria-current', String(offset >= 0 && offset < $duration));
+    const duration = Number(cue.dataset.duration) || $duration;
+    cue.setAttribute('aria-current', String(offset >= 0 && offset < duration));
   }
 }
 function jump(time, play) {
@@ -149,8 +232,27 @@ for (const tab of tabs) tab.onclick = () => {
   for (const button of tabs) button.setAttribute('aria-pressed', String(button === tab));
   jump(previous.currentTime, playing);
 };
-for (const cue of cues) cue.onclick = () => jump(Number(cue.dataset.time), true);
-for (const player of document.querySelectorAll('audio')) player.ontimeupdate = highlight;
+for (const cue of cues) cue.onclick = () => {
+  passage = {start: Number(cue.dataset.time), duration: Number(cue.dataset.duration) || $duration};
+  selected.textContent = cue.querySelector('b').textContent.replace('▶', '').trim();
+  jump(passage.start, true);
+};
+repeat.onchange = () => {
+  if (!repeat.checked) return;
+  if (!passage) cues[0].click();
+  else jump(passage.start, true);
+};
+for (const player of document.querySelectorAll('audio')) {
+  player.ontimeupdate = () => {
+    if (player !== active) return;
+    if (passage && repeat.checked && !active.paused && active.currentTime >= passage.start + passage.duration) {
+      jump(passage.start, true);
+    } else highlight();
+  };
+  player.onended = () => {
+    if (player === active && passage && repeat.checked && passage.start < player.duration) jump(passage.start, true);
+  };
+}
 highlight();
 </script>
 </body></html>

@@ -3,14 +3,16 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
+import numpy as np
 import pretty_midi
 
 from basic_pitch.inference import save_note_events
 from basic_pitch.performance import performance_events
 from basic_pitch.performance_comparison import render_comparison, transcode_source
+from basic_pitch.performance_evaluation import evaluate_audio, evaluate_parts
 from basic_pitch.performance_page import write_review_page
 from basic_pitch.performance_render import render_performance
 from basic_pitch.performance_review import review_performance
@@ -66,6 +68,7 @@ def save_package(
     wav: bool,
     overwrite: bool,
     sounds: Optional[Sequence[SoundEvent]] = None,
+    references: Optional[Mapping[str, Tuple[np.ndarray, int]]] = None,
 ) -> None:
     """Keep the source recording separate from the rendered comparison and its portable archive."""
     target = _destination(source, output)
@@ -95,13 +98,17 @@ def save_package(
         review.update(
             bpm=bpm, resolution=after.resolution, notes=len(events), comparison_order=["before", "performance"]
         )
-        for name, data in (("riffs", riffs), ("review", review)):
-            (stage / f"{name}.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-
         render_performance(before, sample_rate, mp3=stage / "before.mp3")
         render_performance(
             after, sample_rate, wav=stage / "performance.wav" if wav else None, mp3=stage / "performance.mp3"
         )
+        print("Checking the timing and pitch of both renders against the recording...")
+        evaluation = evaluate_audio(source, stage / "before.mp3", stage / "performance.mp3")
+        if references:
+            evaluate_parts(evaluation, references, before, after)
+        review["evaluation"] = evaluation
+        for name, data in (("riffs", riffs), ("review", review)):
+            (stage / f"{name}.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         render_comparison(
             stage / "before.mp3",
             stage / "performance.mp3",
@@ -118,6 +125,9 @@ def save_package(
                 compression = ZIP_STORED if file.suffix == ".mp3" else ZIP_DEFLATED
                 archive.write(file, file.relative_to(stage).as_posix(), compress_type=compression)
         transcode_source(source, stage / "source.mp3")
+        write_review_page(stage / "index.html", source.stem, review, local_source=True)
         _publish(stage, target, overwrite)
+    for issue in evaluation["issues"]:
+        print(f"Check {issue['part']} at {issue['start']:.1f}s — {issue['reason']}")
     print(f"Saved {len(events)} notes at {bpm:g} BPM. Listen at {target / 'index.html'}")
     print(f"Saved performance package to {target / 'package.zip'}")

@@ -50,3 +50,54 @@ def test_unchanged_performance_has_a_fallback_cue(tmp_path: Path) -> None:
     page = output.read_text(encoding="utf-8")
     assert "Both versions match" in page and "First passage" in page
     assert "0:00.0" in page and "125.5 BPM" in page
+
+
+def test_evaluation_shows_playable_passages_and_local_source_only_when_requested(tmp_path: Path) -> None:
+    output = tmp_path / "index.html"
+    first = {"lag_ms": 45, "timing": 0.25, "pitch": None, "coverage": 0.91}
+    final = {"lag_ms": -10, "timing": 0.6, "pitch": 0.82, "coverage": 0.95}
+    label = 'Lead </script><script>alert("x")</script>'
+    review = {
+        "bpm": 120.0,
+        "duration": 3.1,
+        "changed": False,
+        "tracks": {},
+        "cues": [{"start": 0.0, "tracks": []}],
+        "evaluation": {
+            "before": first,
+            "after": final,
+            "parts": {label: {"before": first, "after": {**final, "lag_ms": 0}}},
+            "issues": [{"start": 63.2, "duration": 2.5, "reason": "Short <gap>", "part": label}] * 6,
+        },
+    }
+    write_review_page(output, "Session", review)
+    page = output.read_text(encoding="utf-8")
+    assert "source.mp3" not in page and 'aria-controls="source"' not in page
+    assert "45 ms late" in page and "10 ms early" in page and ">0 ms<" in page
+    assert "0.25" in page and "0.82" in page and "95%" in page and "—" in page
+    assert "None" not in page and label not in page and page.count("<script>") == 1
+    assert page.count('data-time="63.2" data-duration="2.5"') == 5
+    assert "Short &lt;gap&gt;" in page and "1:03.2" in page
+    write_review_page(output, "Session", review, local_source=True)
+    local = output.read_text(encoding="utf-8")
+    assert 'aria-controls="source"' in local and 'src="source.mp3"' in local
+    assert local.count("<audio ") == 3 and "https:" not in local
+
+
+def test_empty_evaluation_has_no_invented_issue_cues(tmp_path: Path) -> None:
+    output = tmp_path / "index.html"
+    write_review_page(
+        output,
+        "Silence",
+        {
+            "bpm": 120.0,
+            "duration": 3.1,
+            "changed": False,
+            "tracks": {},
+            "cues": [{"start": 0.0, "tracks": []}],
+            "evaluation": {"before": {}, "after": {}, "issues": []},
+        },
+    )
+    page = output.read_text(encoding="utf-8")
+    assert "No passages flagged" in page and page.count("data-time=") == 1
+    assert "<details>" not in page and "source.mp3" not in page

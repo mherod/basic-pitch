@@ -78,6 +78,13 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
     monkeypatch.setattr("basic_pitch.performance_render.check_renderer", Mock())
     pipeline.render.side_effect = lambda midi, rate, mp3, **kwargs: mp3.write_bytes(b"render")
     pipeline.compare.side_effect = lambda before, after, out, starts, duration: out.write_bytes(b"pairs")
+    pipeline.evaluate.return_value = {
+        "before": {"timing": 0.3},
+        "after": {"timing": 0.7},
+        "issues": [{"start": 0.0, "duration": 0.5, "part": "Full mix", "reason": "Check the attacks"}],
+        "parts": {},
+    }
+    monkeypatch.setattr("basic_pitch.performance_package.evaluate_audio", pipeline.evaluate)
     monkeypatch.setattr("basic_pitch.performance_package.render_performance", pipeline.render)
     monkeypatch.setattr("basic_pitch.performance_package.render_comparison", pipeline.compare)
     main()
@@ -85,8 +92,13 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
     assert pipeline.separate.call_args.kwargs["demucs_model_name"] == "htdemucs_6s"
     assert pipeline.infer.call_count == 2  # Once per pitched stem.
     assert pipeline.render.call_count == 2
+    pipeline.evaluate.assert_called_once()
+    ref, first, final = pipeline.evaluate.call_args.args
+    assert (ref, first.name, final.name) == (source, "before.mp3", "performance.mp3")
     pipeline.compare.assert_called_once()
     report = json.loads((target / "review.json").read_text())
+    assert report["evaluation"] == pipeline.evaluate.return_value
+    assert 'src="source.mp3"' in (target / "index.html").read_text()
     assert report["notes"] == 3 and report["bpm"] == 120
     assert report["tracks"]["Vocals"]["changed"] and not report["tracks"]["Bass"]["changed"]
     assert (target / "source.mp3").read_bytes() == source.read_bytes()
@@ -104,8 +116,9 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
         assert solo.instruments[0].notes[0].pitch == part.notes[0].pitch
     with ZipFile(target / "package.zip") as archive:
         assert "source.mp3" not in archive.namelist()
+        assert b"source.mp3" not in archive.read("index.html")
+        assert b"Check the attacks" in archive.read("index.html")
         for name in (
-            "index.html",
             "performance.mid",
             "performance.mp3",
             "parts/bass.mid",

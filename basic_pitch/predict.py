@@ -206,7 +206,7 @@ def main() -> None:
     parser.add_argument(
         "--performance-package",
         action="store_true",
-        help="Run --performance and save MIDI parts, first and final renders, an A/B review page and a ZIP.",
+        help="Run --performance, check both renders against the recording and save MIDI parts, a player and a ZIP.",
     )
     parser.add_argument(
         "--render-mp3",
