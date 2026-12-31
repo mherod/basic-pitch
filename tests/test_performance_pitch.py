@@ -114,6 +114,23 @@ def test_sub_bass_uses_measured_gates_and_limits_wheel(sr: int) -> None:
     assert all(any(b.time == n.end and b.pitch == 0 for b in bass.pitch_bends) for n in bass.notes)
 
 
+@pytest.mark.parametrize("sr", [22050, 44100])
+def test_round_bass_preserves_dynamics_and_respects_bright_tones_and_custom_programs(sr: int) -> None:
+    source = pretty_midi.Instrument(38, name="Bass")
+    source.notes.append(pretty_midi.Note(81, 41, 0, 2))
+    source.pitch_bends.append(pretty_midi.PitchBend(805, 0.45))
+    t = np.arange(2 * sr) / sr
+    wave = 0.15 * np.sin(2 * np.pi * t * 88)
+    played = perform_bass(source, wave, sr)
+    assert played.name == "Round bass" and played.program == 79
+    assert source.program == 38 and played.notes[0].velocity == 81 and played.pitch_bends[0].pitch == 805
+    for overtone in (176, 1760):
+        bright = wave + 0.1 * np.sin(2 * np.pi * t * overtone)
+        assert perform_bass(source, bright, sr) is source
+    source.program = 33
+    assert perform_bass(source, wave, sr) is source
+
+
 @pytest.mark.parametrize("case", ["regular", "upper", "chord", "sustained", "silence"])
 def test_sub_bass_fallback(case: str) -> None:
     source = pretty_midi.Instrument(38, name="Bass")

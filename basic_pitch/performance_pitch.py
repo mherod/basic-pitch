@@ -13,7 +13,8 @@ from scipy import ndimage, signal
 # Analysis rates share the same approximately 5 ms frame times.
 _LEAD_RATE = 11025
 _BASS_RATE = 2205
-_STEP = 55 / _LEAD_RATE
+_LEAD_HOP = 55
+_STEP = _LEAD_HOP / _LEAD_RATE
 
 
 def _mono(instrument: pretty_midi.Instrument, audio: np.ndarray, sr: int, rate: int) -> Optional[np.ndarray]:
@@ -51,7 +52,7 @@ def _add(track: pretty_midi.Instrument, start: int, pitch: np.ndarray, velocity:
 
 def _lead_frames(wave: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Follow short pitch scoops with YIN and check waveform agreement one local period apart."""
-    hop, width = 55, 460
+    hop, width = _LEAD_HOP, 460
     levels = ndimage.uniform_filter1d(wave.astype(float) ** 2, 132)[::hop]
     padded = np.pad(wave, width // 2)
     pitches = np.empty(len(levels))
@@ -80,10 +81,10 @@ def _lead_frames(wave: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def _same_fragment(wave: np.ndarray, start: int, stop: int, offset: int) -> bool:
     """Verify a short attack at the same relative point beside a second confirmed glide."""
-    lo, hi = (start + offset - 4) * 55, (stop + offset + 4) * 55
+    lo, hi = (start + offset - 4) * _LEAD_HOP, (stop + offset + 4) * _LEAD_HOP
     if lo < 0 or hi > len(wave) or abs(offset) < stop - start + 4:
         return False
-    clip = wave[start * 55 : stop * 55]
+    clip = wave[start * _LEAD_HOP : stop * _LEAD_HOP]
     peer = wave[lo:hi]
     dot = signal.correlate(peer, clip, mode="valid")
     energy = np.cumsum(np.r_[0, peer**2], dtype=float)
@@ -182,9 +183,23 @@ def perform_lead(
 
 
 def perform_bass(instrument: pretty_midi.Instrument, audio: np.ndarray, sample_rate: int) -> pretty_midi.Instrument:
-    """Use the sub-band envelope and phase only for a predominantly sub-bass part. Use a ±2 wheel."""
+    """Match smooth bass tones or follow the sub-band envelope and phase with a ±2 wheel."""
     wave = _mono(instrument, audio, sample_rate, _BASS_RATE)
-    if wave is None or np.mean([n.pitch < 37 for n in instrument.notes]) < 0.7:
+    if wave is None:
+        return instrument
+    if np.mean([n.pitch < 37 for n in instrument.notes]) < 0.7:
+        # At low pitches the GM ocarina approximates a sine wave. Keep the
+        # original notes, bends and dynamics when only the timbre needs changing.
+        if instrument.program == 38 and np.mean([37 <= n.pitch <= 49 for n in instrument.notes]) >= 0.9:
+            freq, power = signal.welch(wave, _BASS_RATE, nperseg=min(1024, len(wave)), scaling="density")
+            fundamental = power[(freq >= 67) & (freq <= 140)].sum() * freq[1]
+            # Compare with full-band energy so bright overtones lost in resampling
+            # still disqualify a plucked or distorted bass.
+            if fundamental >= 0.9 * np.mean(audio**2):
+                smooth = deepcopy(instrument)
+                smooth.program = 79
+                smooth.name = "Round bass"
+                return smooth
         return instrument
     band = signal.sosfiltfilt(signal.butter(4, (27, 66), fs=_BASS_RATE, btype="bandpass", output="sos"), wave)
     if np.sum(band**2) < np.sum(wave**2) * 0.67:
