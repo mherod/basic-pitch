@@ -10,6 +10,8 @@ from typing import Iterable, Optional, Sequence, Tuple
 import numpy as np
 import pretty_midi
 
+from basic_pitch.performance_file import order_tracks
+
 
 def check_renderer(mp3: bool) -> Path:
     for tool in (("fluidsynth", "ffmpeg") if mp3 else ("fluidsynth",)):
@@ -24,7 +26,7 @@ def check_renderer(mp3: bool) -> Path:
 def _synthesize(midi: pretty_midi.PrettyMIDI, output: Path, sample_rate: int, fonts: Sequence[Path]) -> None:
     """Play the serialized file. A preset in a later soundfont replaces the same one in an earlier font."""
     score = output.with_suffix(".mid")
-    midi.write(str(score))
+    order_tracks(midi).write(str(score))
     options = ["-ni", "-q", "-F", str(output), "-T", "wav", "-O", "float", "-r", str(sample_rate)]
     options += ["-g", "0.65", "-R", "1", "-C", "0"]
     subprocess.run(["fluidsynth", *options, *map(str, fonts), str(score)], check=True)

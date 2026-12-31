@@ -14,6 +14,7 @@ from basic_pitch.performance import performance_events
 from basic_pitch.performance_comparison import render_comparison, transcode_source
 from basic_pitch.performance_corrections import correct_performance
 from basic_pitch.performance_evaluation import _decode, _select, evaluate_audio
+from basic_pitch.performance_file import write_midi
 from basic_pitch.performance_page import write_review_page
 from basic_pitch.performance_render import play_tracks, render_performances
 from basic_pitch.performance_review import review_performance
@@ -103,9 +104,16 @@ def _publish(stage: Path, target: Path, overwrite: bool) -> None:
 def _replay(
     parts: Mapping[str, StemTranscriptionResult], midi: pretty_midi.PrettyMIDI, names: Iterable[str]
 ) -> Dict[str, StemTranscriptionResult]:
-    """Bring the results of changed tracks into line with the MIDI."""
+    """Bring the results of changed tracks into line with the MIDI. Add a result for each new track."""
     played = {track.name: track for track in midi.instruments if track.name in set(names)}
     tempo = float(midi.get_tempo_changes()[1][0])
+    known = {part.instrument.name for part in parts.values()}
+    parts = dict(parts)
+    for name in played.keys() - known:
+        key = name.lower().replace(" ", "_")
+        while key in parts:
+            key += "_fx"
+        parts[key] = StemTranscriptionResult(key, played[name], [])
     return {
         name: (
             replay_result(part, played[part.instrument.name], tempo)
@@ -178,7 +186,7 @@ def _save_source_sounds(
     if midi is None:
         print("No voice or drum part could use sounds from this recording")
         return []
-    midi.write(str(folder / "source-sounds.mid"))
+    report["file"] = write_midi(midi, folder / "source-sounds.mid")
     report["measured"] = measure_source_sounds(midi, references, font, evidence, check)
     level = loudness(_decode(stage / "performance.mp3"), 16000)
     wave = play_tracks(midi, midi.instruments, 44100, [font], mono=False)
@@ -240,7 +248,8 @@ def save_package(
         if check is not None and corrections:
             print("Looking for lost attacks, split notes and uneven drum hits...")
             after, references, choices["edits"] = try_edits(after, references, check)
-            parts = _replay(parts, after, [edit["track"] for edit in choices["edits"] if edit["accepted"]])
+            edited = [edit for edit in choices["edits"] if edit["accepted"]]
+            parts = _replay(parts, after, [n for edit in edited for n in edit.get("tracks", [edit["track"]])])
         if any(choices.values()):
             riffs = riff_report(parts, after)
         # A louder arrangement must not make the unchanged bass and drums quieter in B than in A.
@@ -277,8 +286,9 @@ def save_package(
             repeats = check_riffs(riffs["riffs"], after, origins, evidence)
         riffs = {**riffs, "riffs": repeats}
 
-        before.write(str(stage / "before.mid"))
-        after.write(str(stage / "performance.mid"))
+        saved = {
+            name: write_midi(midi, stage / name) for name, midi in (("before.mid", before), ("performance.mid", after))
+        }
         bpm = float(after.get_tempo_changes()[1][0])
         for name, part in parts.items():
             if not part.instrument.notes:
@@ -301,6 +311,7 @@ def save_package(
             corrections={"enabled": corrections, "attempts": attempts},
             evaluation=evaluation,
             choices=choices,
+            files=saved,
         )
         for name, data in (("riffs", riffs), ("review", review)):
             (stage / f"{name}.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -337,6 +348,9 @@ def save_package(
     for name, stem in evaluation.get("stems", {}).items():
         if stem["status"] == "ambiguous":
             print(f"Cannot judge the {name} stem. {'. '.join(stem['notes'])}")
+    for name, found in saved.items():
+        for problem in found["problems"]:
+            print(f"Check {name}. {problem}")
     for issue in evaluation["issues"]:
         print(f"Check {issue['part']} at {issue['start']:.1f}s — {issue['reason']}")
     print(f"Saved {len(events)} notes at {bpm:g} BPM. Listen at {target / 'index.html'}")

@@ -38,6 +38,7 @@ from basic_pitch.drums import DrumTranscriptionConfig, transcribe_drums_audio
 from basic_pitch.effect_detection import ISOLATED_CLASSES, detect_isolated_effects, matches_effect
 from basic_pitch.effect_midi import render_effects
 from basic_pitch.effect_samples import EffectClip, save_effect_samples as export_effect_samples
+from basic_pitch.performance_file import write_midi
 from basic_pitch.piano_loop import PianoLoop, review_piano_loop
 from basic_pitch.picking import recover_picks
 from basic_pitch.reattacks import check_drum_tempo, join_reattacks
@@ -977,7 +978,8 @@ def predict_multitrack_and_save(
         if save_midi and not performance_package:
             midi_path = build_output_path(audio_path, out_dir, OutputExtensions.MIDI, overwrite=overwrite)
             try:
-                merged_midi.write(str(midi_path))
+                for problem in write_midi(merged_midi, midi_path)["problems"]:
+                    print(f"Check {midi_path.name}. {problem}")
                 file_saved_confirmation(OutputExtensions.MIDI.name, midi_path)
             except Exception as e:
                 failed_to_save(OutputExtensions.MIDI.name, midi_path)
