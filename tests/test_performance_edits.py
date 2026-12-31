@@ -61,6 +61,31 @@ def test_cut_legato_group_and_unrelated_automation_stay_in_place() -> None:
     assert edit_phrase(part, 1.12, 0.55, shift_ms=-50) is None
 
 
+def test_connected_notes_move_together_with_their_legato_switch() -> None:
+    part = _part()
+    part.notes[1].end = 1.262  # Notes 1 and 2 touch, so a synth can slide between them.
+    joined = [pm.ControlChange(68, 127, 1.0), pm.ControlChange(68, 0, 1.5)]
+    assert edit_phrase(part, 0.8, 1.5, shift_ms=-50) is None  # Without legato this is a chord.
+    part.control_changes += joined
+    result = edit_phrase(part, 0.8, 1.5, shift_ms=-50)
+    assert result is not None
+    assert [n.start for n in result.notes] == pytest.approx([0.25, 0.95, 1.2, 1.7, 2.5])
+    assert [c.time for c in result.control_changes if c.number == 68] == pytest.approx([0.95, 1.45])
+    # A long overlap is still a chord, even while legato is on.
+    part.notes[1].end = 1.3
+    assert edit_phrase(part, 0.8, 1.5, shift_ms=-50) is None
+
+
+def test_a_phrase_can_move_over_the_expression_of_a_release() -> None:
+    part = _part()
+    part.control_changes.append(pm.ControlChange(11, 40, 0.97))  # A fade in the rest before note 1.
+    result = edit_phrase(part, 0.8, 1.5, shift_ms=-50)
+    assert result is not None and len(result.notes) == 5
+    levels = {c.time: c.value for c in result.control_changes if c.number == 11}
+    assert 0.97 not in levels and levels[0.95] == 95
+    assert (0.97, 40) in [(c.time, c.value) for c in part.control_changes]
+
+
 def test_pitch_change_is_local_and_bounds_are_atomic() -> None:
     part = _part()
     result = edit_phrase(part, 0.8, 1.5, semitones=-2)
