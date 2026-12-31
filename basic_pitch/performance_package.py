@@ -151,8 +151,9 @@ def _route(
             for key, track in tracks.items():
                 result = parts.get(key, StemTranscriptionResult(key, track, []))
                 parts[key] = replay_result(result, track, tempo)
-            midi = swap_tracks(midi, item.after, list(tracks.values()))
-            item = renamed(item, [track.name for track in tracks.values()])
+            others = item.others
+            midi = swap_tracks(midi, [n for n in item.after if n not in others], list(tracks.values()))
+            item = renamed(item, [*(track.name for track in tracks.values()), *others])
         chosen.append(item)
     return midi, parts, chosen, report
 
@@ -307,7 +308,7 @@ def save_package(
             # Each part keeps every tempo of the song, so that its bars line up with the full file.
             solo = copy(after)
             solo.instruments = [part.instrument]
-            solo.write(str(stage / "parts" / f"{name}.mid"))
+            saved[f"parts/{name}.mid"] = write_midi(solo, stage / "parts" / f"{name}.mid")
 
         # Export the played velocities and wheel ranges, including unmodified tracks.
         events = [event for track in after.instruments for event in performance_events(track)]

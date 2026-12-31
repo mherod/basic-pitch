@@ -8,6 +8,7 @@ import pretty_midi
 import pytest
 
 from basic_pitch import performance_evaluation as ev
+from basic_pitch.note_creation import set_bend_range
 from basic_pitch.performance_picks import find_picks, rock_guitars, settle_picks, shift_notes, sound_delay
 from performance_synth import line, play, song
 
@@ -104,6 +105,24 @@ def test_the_delay_of_a_soft_sound_is_not_taken_from_the_next_note(delay: float,
     times = [round(0.5 + step * i, 2) for i in range(16)]
     part = line("Bass", [(40, t, t + 0.9 * step) for t in times], 79)
     assert sound_delay(part, _attacks([t + delay for t in times])) == pytest.approx(delay, abs=0.003)
+
+
+def test_slides_and_swells_move_with_their_notes() -> None:
+    part = line("Bass", [(KEYS[i % 4], t + (0.03 if i % 2 else -0.02), t + 0.35) for i, t in enumerate(TIMES)], 33)
+    part.control_changes = [pretty_midi.ControlChange(7, 90, 0.0)]
+    offsets = (0.0, 0.05, 0.1, 0.2)
+    for note in part.notes:
+        part.pitch_bends += [pretty_midi.PitchBend(round(2000 * o), note.start + o) for o in offsets]
+        part.control_changes.append(pretty_midi.ControlChange(11, 80, note.start + 0.1))
+    set_bend_range(part, 12, 1 / 1920)
+    setup = [(c.number, c.time) for c in part.control_changes if c.number != 11]
+    for moved in (settle_picks(part, _attacks(TIMES)), shift_notes(part, 0.04), shift_notes(part, -0.04)):
+        starts = _starts(moved)
+        assert starts != pytest.approx(_starts(part), abs=0.01)
+        assert [b.time for b in moved.pitch_bends] == pytest.approx([s + o for s in starts for o in offsets], abs=1e-6)
+        swells = [c.time for c in moved.control_changes if c.number == 11]
+        assert swells == pytest.approx([s + 0.1 for s in starts], abs=1e-6)
+        assert [(c.number, c.time) for c in moved.control_changes if c.number != 11] == setup
 
 
 def test_rock_guitars_keep_every_note() -> None:

@@ -51,7 +51,7 @@ def find_phrases(audio: np.ndarray, rate: int) -> List[Tuple[float, float]]:
     active = level > max(_QUIET_DB, float(np.percentile(level, 98)) - 30)
     edges = np.flatnonzero(np.diff(np.r_[0, active.astype(int), 0]))
     phrases: List[List[float]] = []
-    for start, end in edges.reshape(-1, 2) * _HOP:
+    for start, end in edges.reshape(-1, 2) * size / rate:
         if phrases and start - phrases[-1][1] <= 0.4:
             phrases[-1][1] = end
         else:
@@ -145,7 +145,7 @@ def _connect(notes: Sequence[pretty_midi.Note], audio: np.ndarray, rate: int) ->
     for note in sorted(deepcopy(list(notes)), key=lambda n: n.start):
         before = last.get(note.pitch)
         if before is not None and note.start - before.end <= 0.15:
-            a, b = round(before.end * 100), round(note.start * 100)
+            a, b = round(before.end * rate / size), round(note.start * rate / size)
             around = level[max(0, a - 8) : b + 8]
             held = level[max(0, a - 2) : b + 3]
             if len(held) and held.min() > np.median(around) - 6 and held.max() < np.median(around) + 4:

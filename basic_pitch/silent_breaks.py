@@ -41,7 +41,8 @@ def find_breaks(audio: np.ndarray, sample_rate: int) -> List[Break]:
         inside = float(np.percentile(level[a:b], 75))
         before, after = np.percentile(level[max(0, a - 100) : a], 75), np.percentile(level[b : b + 100], 75)
         if min(before, after) - inside >= _DROP_DB:
-            breaks.append((float(a * _HOP_S), float(b * _HOP_S)))
+            # At 22.05 kHz a hop is a little shorter than 10 ms, and that adds up over a song.
+            breaks.append((float(a * hop / sample_rate), float(b * hop / sample_rate)))
     return breaks
 
 

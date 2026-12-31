@@ -16,10 +16,33 @@ _DRUMS = 9
 MELODIC = 15
 
 
+def _release(track: pretty_midi.Instrument) -> pretty_midi.Instrument:
+    """End each note before its own key is struck again. The first release would stop both notes."""
+    held: Dict[int, pretty_midi.Note] = {}
+    notes: List[pretty_midi.Note] = []
+    changed = False
+    for note in sorted(track.notes, key=lambda n: (n.start, n.pitch)):
+        last = held.get(note.pitch)
+        if last is not None and last.end > note.start:
+            changed = True
+            if note.start - last.start < 0.001:
+                last.end, last.velocity = max(last.end, note.end), max(last.velocity, note.velocity)
+                continue
+            last.end = note.start
+        held[note.pitch] = copy(note)
+        notes.append(held[note.pitch])
+    if not changed:
+        return track
+    result = copy(track)
+    result.notes = notes
+    return result
+
+
 def order_tracks(midi: pretty_midi.PrettyMIDI) -> pretty_midi.PrettyMIDI:
-    """Return a shallow copy without empty tracks, and with the drums at the end."""
+    """Return a shallow copy without empty tracks or doubled keys, and with the drums at the end."""
     result = copy(midi)
-    result.instruments = sorted((track for track in midi.instruments if track.notes), key=lambda t: bool(t.is_drum))
+    tracks = [track if track.is_drum else _release(track) for track in midi.instruments if track.notes]
+    result.instruments = sorted(tracks, key=lambda t: bool(t.is_drum))
     return result
 
 
@@ -28,6 +51,7 @@ def _read(track: Any) -> Dict[str, Any]:
     found: Dict[str, Any] = {"name": "", "channel": None, "program": None, "notes": 0, "bend_range": 2}
     channels = set()
     selected: List[Optional[int]] = [None, None]
+    sounding = set()
     bent = False
     for message in track:
         if message.type == "track_name":
@@ -39,6 +63,11 @@ def _read(track: Any) -> Dict[str, Any]:
             found["program"] = message.program
         elif message.type == "note_on" and message.velocity > 0:
             found["notes"] += 1
+            if message.note in sounding:
+                found["doubled"] = found.get("doubled", 0) + 1
+            sounding.add(message.note)
+        elif message.type in ("note_on", "note_off"):
+            sounding.discard(message.note)
         elif message.type == "pitchwheel" and message.pitch:
             bent = True
         elif message.type == "control_change":
@@ -57,7 +86,7 @@ def check_file(path: Union[Path, str], midi: pretty_midi.PrettyMIDI) -> Dict[str
     """Read a saved file back, and list each way in which a synth would not play what was meant.
 
     Compare channels, programs, note counts and the range of each pitch wheel with the tracks in
-    memory. The file must hold the tracks in the same order.
+    memory, and look for keys struck twice. The file must hold the tracks in the same order.
     """
     import mido
 
@@ -77,6 +106,8 @@ def check_file(path: Union[Path, str], midi: pretty_midi.PrettyMIDI) -> Dict[str
             problems.append(f"{name} has program {found['program']} instead of {track.program}")
         if found["notes"] != len(track.notes):
             problems.append(f"{name} has {found['notes']} notes instead of {len(track.notes)}")
+        if "doubled" in found and not track.is_drum:
+            problems.append(f"{name} strikes {found['doubled']} keys that still sound")
         wanted = next((control.value for control in track.control_changes if control.number == 6), 2)
         if "late_range" in found:
             problems.append(f"{name} bends before its range is set")

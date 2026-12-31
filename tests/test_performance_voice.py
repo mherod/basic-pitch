@@ -61,6 +61,13 @@ def test_pitch_changes_inside_a_vowel_have_no_new_attack() -> None:
     assert not source.control_changes and not source.pitch_bends
 
 
+def test_a_repeated_note_in_one_vowel_does_not_overlap_itself() -> None:
+    notes = [(60, a, b) if i == 1 else (key, a, b) for i, (key, a, b) in enumerate(NOTES)]
+    part = connect_voice(line("Vocals", notes), _voice(notes), SR)
+    gaps = [b.start - a.end for a, b in zip(part.notes, part.notes[1:])]
+    assert gaps[0] == pytest.approx(0) and gaps[1] == pytest.approx(-0.012)
+
+
 def test_slides_and_vibrato_follow_the_recording_within_the_default_wheel() -> None:
     t = np.arange(3 * SR) / SR
     sway = 0.35 * np.sin(2 * np.pi * 5.5 * t) * (t > 1.2)

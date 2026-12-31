@@ -76,11 +76,12 @@ def test_a_bank_plays_its_pitch_layers_and_fader(tmp_path: Path) -> None:
     assert 20 * np.log10(soft / loud) == pytest.approx(40 * np.log10(64 / 127), abs=1.5)
 
 
-def _singer() -> Tuple[pretty_midi.Instrument, np.ndarray]:
+def _singer(higher: int = 0) -> Tuple[pretty_midi.Instrument, np.ndarray]:
     """Sing a tune through two vowels, with breath in the gaps."""
     rate = 44100
-    part = line("Vocals", melody())
-    source = play(song(line("Vocals", melody(), 81)), [line("Vocals", melody(), 81)], rate)
+    tune = [(key + higher, start, end) for key, start, end in melody()]
+    part = line("Vocals", tune)
+    source = play(song(line("Vocals", tune, 81)), [line("Vocals", tune, 81)], rate)
     wave = np.zeros(len(source))
     for i, note in enumerate(part.notes):
         clip = slice(round(note.start * rate), round((note.end + 0.02) * rate))
@@ -106,6 +107,13 @@ def test_the_synthetic_voice_follows_the_vowels_better_than_general_midi(tmp_pat
     )
     assert shaped["tone_db"] < 0.7 * plain["tone_db"]
     assert abs(shaped["presence_db"]) < 5 < abs(plain["presence_db"])
+
+
+def test_a_very_high_voice_can_be_built() -> None:
+    part, recorded = _singer(27)
+    assert max(note.pitch for note in part.notes) == 99
+    voice, preset = build_voice(part, recorded, 44100, 53)
+    assert len(voice.notes) == len(part.notes) and preset.zones
 
 
 def test_the_synthetic_voice_holds_no_recorded_audio() -> None:

@@ -123,6 +123,16 @@ def test_the_new_track_is_set_to_the_level_in_the_stem() -> None:
     assert [c.value for c in track.control_changes if c.number == 7] == [round(100 * 0.7**0.5)]
 
 
+def test_noise_is_not_measured_against_the_kick_that_follows_it() -> None:
+    track = line("Reversed noise", [(60, end - 1.1, end) for end in TURNS], 119)
+    hiss = _place(np.zeros(round(SECONDS * RATE)), False)
+    t = np.arange(round(0.3 * RATE)) / RATE
+    kicks = _add(np.zeros_like(hiss), [end - 0.05 for end in TURNS], lambda: 0.9 * np.sin(2 * np.pi * 60 * t))
+    match_level(track, 0.4 * hiss + kicks, hiss)
+    (volume,) = [c.value for c in track.control_changes if c.number == 7]
+    assert volume == pytest.approx(100 * 0.4**0.5, abs=2)
+
+
 class _Check(sounds.MixCheck):
     def __init__(self, wave: np.ndarray) -> None:
         self.wave = stems.resample(wave, RATE, ev._RATE)

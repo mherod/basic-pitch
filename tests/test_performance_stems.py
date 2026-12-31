@@ -171,6 +171,13 @@ def test_provenance_follows_effects_to_their_loudest_stem() -> None:
     assert found["piano"].after == () and found["piano"].before == ()
 
 
+def test_stems_of_different_lengths_can_be_added_up() -> None:
+    audio = {"vocals": np.ones(RATE), "bass": np.ones(RATE - 441), "drums": np.ones(RATE + 7)}
+    found = assign_stems(audio, RATE, {}, {}, {}, {})
+    assert [item.stem for item in found] == list(audio)
+    assert np.sum([item.samples for item in found], axis=0)[[0, -1]].tolist() == [3, 1]
+
+
 def test_new_versions_are_measured_on_the_same_frames() -> None:
     lead = line("Other", melody(), 81)
     riff = line("Guitar", [(52, 0.2 + 0.5 * i, 0.6 + 0.5 * i) for i in range(8)], 52)

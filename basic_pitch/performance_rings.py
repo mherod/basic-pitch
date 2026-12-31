@@ -259,8 +259,12 @@ def match_level(track: pretty_midi.Instrument, target: np.ndarray, played: np.nd
 
     Both are at 32 kHz on the same scale, and played holds this track alone. A steady note shares
     the stem with other sounds, so compare only the band around it. A bent one needs the whole.
+    Noise has no pitch, and lies above the kicks.
     """
     gaps = []
+    if track.program == _NOISE:
+        bright = signal.butter(4, 1000, btype="highpass", fs=RATE, output="sos")
+        target, played, whole = signal.sosfilt(bright, target), signal.sosfilt(bright, played), True
     size = min(len(target), len(played))
     for pitch in [0] if whole else sorted({note.pitch for note in track.notes}):
         if whole:

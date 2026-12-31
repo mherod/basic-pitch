@@ -200,7 +200,8 @@ def connect_voice(
             # Correct the resting pitch, and keep most of the slides and vibrato around it.
             curve = (1.0 - tune_strength) * curve + tune_strength * 0.45 * (curve - np.median(curve))
             if i + 1 < len(phrase):
-                note.end = end + _OVERLAP
+                # One key cannot sound twice. The first release would stop the second note.
+                note.end = end + (_OVERLAP if phrase[i + 1].pitch != note.pitch else 0.0)
             for k in range(0, len(curve), 2):
                 value = int(np.clip(round(curve[k] * 8192 / _WHEEL), -8192, 8191))
                 result.pitch_bends.append(pretty_midi.PitchBend(value, min(note.start + k * _STEP, end)))

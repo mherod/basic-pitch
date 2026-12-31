@@ -50,6 +50,12 @@ class StemReference:
     sung: Optional[bool] = None
     passages: Tuple[Passage, ...] = ()
 
+    @property
+    def others(self) -> Tuple[str, ...]:
+        """Name the tracks that no route replaces, such as strings that share the stem with a voice."""
+        split = {track.name for route in self.routes.values() for track in route.values()}
+        return tuple(name for name in self.after if name not in split)
+
 
 @dataclass
 class StemEvidence:
@@ -424,7 +430,10 @@ def assign_stems(
         energy = [sum(float(np.sum(stems[stem][clip].astype(float) ** 2)) for clip in clips) for stem in options]
         home[key] = options[int(np.argmax(energy))]
     result = []
+    # Saved stems can differ by a few samples, and later steps add them up.
+    size = max((len(samples) for samples in stems.values()), default=0)
     for stem, samples in stems.items():
+        samples = np.pad(samples, (0, size - len(samples))) if len(samples) < size else samples
         # The stem's own track comes first. The others were split from it.
         keys = sorted((k for k, owner in home.items() if owner == stem), key=lambda k: k != stem)
         shared = [k for k in home if home[k] != stem and stem in sources[k] and k in after]

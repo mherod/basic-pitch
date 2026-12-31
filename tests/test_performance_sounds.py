@@ -12,6 +12,7 @@ from basic_pitch import performance_evaluation as ev
 from basic_pitch import performance_sounds as sounds
 from basic_pitch import performance_stems as stems
 from basic_pitch.performance_hits import RATE
+from basic_pitch.performance_package import _route
 from basic_pitch.performance_stems import StemReference
 from performance_synth import beat, fit, line, melody, play, song
 
@@ -98,6 +99,31 @@ def test_one_voice_must_still_follow_the_glides() -> None:
     name, trials = sounds.choose_route(item, midi, check)  # type: ignore[arg-type]
     assert name == "Glides and singing"
     assert trials[1]["reason"] == "Loses the pitch of the glides"
+
+
+def test_a_route_leaves_the_other_tracks_of_its_stem_alone() -> None:
+    item, midi, _ = _stem(52)
+    strings = line("Strings", melody(8), 48)
+    midi.instruments.append(strings)
+    recorded = fit(item.samples, SECONDS, RATE) + _solo(strings)
+    item = StemReference("vocals", recorded, RATE, item.before, (*item.after, "Strings"), routes=item.routes)
+    result, _, (chosen,), report = _route(midi, {}, [item], Check(recorded))  # type: ignore[arg-type]
+    assert report["vocals"]["chosen"] == "Singing alone"
+    assert [track.name for track in result.instruments] == ["Bass", "Vocals", "Strings"]
+    assert chosen.after == ("Vocals", "Strings")
+
+
+def test_a_drum_stem_without_a_kit_is_still_measured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stems, "encode_audition", lambda *_: None)
+    sweep = line("Noise sweep", [(60, 1.0, 3.0), (60, 5.0, 7.0)], 122)
+    recorded = _solo(sweep)
+    item = StemReference("drums", recorded, RATE, (), ("Noise sweep",))
+    silent = ev._features(np.zeros(1600))
+    evidence = {"drums": stems.StemEvidence(silent, silent, silent, ("Noise sweep",))}
+    found = sounds.measure_source_sounds(
+        song(sweep), [item], tmp_path / "a.sf2", evidence, Check(recorded)  # type: ignore[arg-type]
+    )
+    assert found["drums"]["coverage"] > 0.9 and "hits" not in found["drums"]
 
 
 def _recording(voice: int, kit: int) -> Tuple[List[StemReference], pretty_midi.PrettyMIDI, np.ndarray]:

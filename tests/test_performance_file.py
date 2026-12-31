@@ -58,6 +58,24 @@ def test_a_range_that_arrives_too_late_or_not_at_all_is_reported(tmp_path: Path)
     assert write_midi(song(part), tmp_path / "b.mid")["problems"] == ["Lead bends before its range is set"]
 
 
+def test_a_key_is_released_before_it_is_struck_again(tmp_path: Path) -> None:
+    # The last two notes start together. A higher note may overlap both of its neighbours.
+    part = line("Lead", [(60, 0.5, 1.012), (60, 1.0, 1.5), (64, 1.4, 2.6), (62, 2.0, 2.2), (62, 2.0, 2.5)], 81)
+    midi = song(part)
+    midi.write(str(tmp_path / "doubled.mid"))
+    assert check_file(tmp_path / "doubled.mid", midi)["problems"] == ["Lead strikes 2 keys that still sound"]
+    assert write_midi(midi, tmp_path / "clean.mid")["problems"] == []
+    (clean,) = order_tracks(midi).instruments
+    assert [(n.pitch, n.start, n.end) for n in clean.notes] == [
+        (60, 0.5, 1.0),
+        (60, 1.0, 1.5),
+        (64, 1.4, 2.6),
+        (62, 2.0, 2.5),
+    ]
+    # The performance in memory stays as it was.
+    assert part.notes[0].end == 1.012 and len(part.notes) == 5
+
+
 def test_a_lost_note_and_a_wrong_sound_are_reported(tmp_path: Path) -> None:
     midi = song(line("Lead", [(60, 0.5, 1.0), (62, 1.0, 1.5)], 81))
     midi.write(str(tmp_path / "a.mid"))

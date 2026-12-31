@@ -137,8 +137,9 @@ def choose_route(item: stems.StemReference, midi: Midi, check: MixCheck) -> Tupl
 
     def audition(name: str) -> Dict[str, Any]:
         tracks = [track for track in item.routes[name].values() if track.notes]
-        candidate = swap_tracks(midi, item.after, tracks)
-        wave = stems.resample(stems.play_stem(candidate, tracks, count), RATE, ev._RATE)
+        candidate = swap_tracks(midi, [n for n in item.after if n not in item.others], tracks)
+        beside = [track for track in midi.instruments if track.name in item.others]
+        wave = stems.resample(stems.play_stem(candidate, [*tracks, *beside], count), RATE, ev._RATE)
         scores = ev._measure(ref, ev._features(wave, count), 0, count)
         played = stems.track_melody(wave, "melody")
         contour = stems.compare_contours(line, played, np.ones(count, dtype=bool))
@@ -595,8 +596,10 @@ def measure_source_sounds(
             entry["melody"] = stems.compare_contours(line, sung, np.ones(count, dtype=bool))
             entry["sound"] = compare_voice(low, played)
         else:
-            wide = stems.resample(item.samples, item.rate, RATE)
-            entry["hits"] = compare_hits(wide, wave, next(t for t in tracks if t.is_drum))
+            kit = next((t for t in tracks if t.is_drum), None)
+            # A drum stem can hold only a sweep of noise, which plays on a melodic track.
+            if kit is not None:
+                entry["hits"] = compare_hits(stems.resample(item.samples, item.rate, RATE), wave, kit)
         result[item.stem] = entry
         stems.encode_audition(wave, RATE, evidence[item.stem].level_db, font.with_name(f"{item.stem}-enhanced.mp3"))
     return result

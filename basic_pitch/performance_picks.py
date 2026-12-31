@@ -21,6 +21,7 @@ _SHARE = 0.5  # Of the strong attacks within two seconds.
 _SOFT = 0.6
 _LEAST = 0.03
 _CHORD = 0.03
+_SETUP = (6, 7, 10, 38, 100, 101)  # Range, volume and pan.
 
 
 def find_picks(attacks: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -33,6 +34,25 @@ def find_picks(attacks: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     left, middle, right = (attacks[peaks + i] for i in (-1, 0, 1))
     shift = 0.5 * (left - right) / np.minimum(left - 2 * middle + right, -1e-9)
     return np.asarray((peaks + np.clip(shift, -0.5, 0.5)) / 100), attacks[peaks]
+
+
+def _carry(track: pretty_midi.Instrument, before: np.ndarray, after: np.ndarray) -> None:
+    """Move bends and expression with the last note that began before them. Before and after hold note starts."""
+    order = np.argsort(before, kind="stable")
+    before, after = before[order], after[order]
+    # The messages that set a range or a level come first in the file, and stay there.
+    setup = max([c.time for c in track.control_changes if c.number in _SETUP and c.time < 0.05], default=0.0)
+    for event in (*track.pitch_bends, *track.control_changes):
+        if event.time <= setup:
+            continue
+        # Half a millisecond allows for times that were rounded to MIDI ticks.
+        last = int(np.searchsorted(before, event.time + 0.0005, side="right")) - 1
+        moved = event.time + (after[last] - before[last] if last >= 0 else 0.0)
+        if last + 1 < len(after):
+            moved = min(moved, after[last + 1])
+        event.time = float(max(moved, setup))
+    track.pitch_bends.sort(key=lambda bend: bend.time)
+    track.control_changes.sort(key=lambda control: control.time)
 
 
 def settle_picks(
@@ -77,6 +97,7 @@ def settle_picks(
             last.end = min(last.end, note.start)
         kept.append(note)
         held[note.pitch] = note
+    _carry(result, starts, np.array([note.start for note in notes]))
     result.notes = [*kept, *_renewed(kept, times, velocities)] if renew else kept
     return result
 
@@ -118,11 +139,14 @@ def shift_notes(track: pretty_midi.Instrument, seconds: float) -> pretty_midi.In
     """Return a copy that starts each note earlier, to make up for a sound that speaks late."""
     result = deepcopy(track)
     last: Dict[int, pretty_midi.Note] = {}
-    for note in sorted(result.notes, key=lambda n: n.start):
+    notes = sorted(result.notes, key=lambda n: n.start)
+    before = np.array([note.start for note in notes])
+    for note in notes:
         note.start = float(np.clip(note.start - seconds, 0.0, note.end - 0.01))
         if note.pitch in last:
             last[note.pitch].end = min(last[note.pitch].end, note.start)
         last[note.pitch] = note
+    _carry(result, before, np.array([note.start for note in notes]))
     return result
 
 

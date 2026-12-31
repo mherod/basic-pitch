@@ -1051,7 +1051,7 @@ def predict_multitrack_and_save(
                     raise IOError(f"  🚨 {stem_midi_path} already exists and would be overwritten.")
                 single_midi = copy(merged_midi)
                 single_midi.instruments = [result.instrument]
-                single_midi.write(str(stem_midi_path))
+                write_midi(single_midi, stem_midi_path)
                 file_saved_confirmation(OutputExtensions.MIDI.name, stem_midi_path)
 
         if performance and (sonify_midi or render_mp3):

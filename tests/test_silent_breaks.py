@@ -36,6 +36,15 @@ def _sounding(track: pretty_midi.Instrument, start: float, end: float) -> List[p
     return [n for n in track.notes if n.end > start + 0.03 and n.start < end - 0.07]
 
 
+def test_a_break_late_in_a_song_is_found_on_time() -> None:
+    # A frame of 10 ms is not a whole number of samples at this rate.
+    rate = 22050
+    tracks = _repeats()
+    mix = np.tile(fit(play(song(*tracks), tracks, rate), SECONDS, rate), 9)
+    mix[round(201.0 * rate) : round(202.0 * rate)] = 0
+    assert np.allclose(find_breaks(mix, rate), [(201.0, 202.05)], atol=0.03)
+
+
 def test_only_a_silence_inside_the_music_is_a_break() -> None:
     piano, drums = _audio(*_repeats())
     mix = piano + drums

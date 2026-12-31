@@ -73,7 +73,8 @@ def _analyse(wave: np.ndarray, pitch: np.ndarray, sung: np.ndarray) -> Tuple[np.
         # Follow the recorded pitch even where the played note stays steady.
         shifts = 2 ** (np.linspace(-0.8, 0.8, 17) / 12)
         near = np.rint(root * shifts[:, None] * np.arange(1, 7) * _FFT / _RATE).astype(int)
-        root *= shifts[np.sqrt(spectrum[near]).sum(axis=1).argmax()]
+        # The highest harmonics of a very high note lie above the spectrum.
+        root *= shifts[np.sqrt(spectrum[np.minimum(near, len(spectrum) - 1)]).sum(axis=1).argmax()]
         lag = int(round(_RATE / root))
         a, b = smooth[i][: _WIDTH - lag], smooth[i][lag:]
         periodic = 2 * np.dot(a, b) / (np.dot(a, a) + np.dot(b, b) + 1e-12)
