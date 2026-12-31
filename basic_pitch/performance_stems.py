@@ -23,6 +23,7 @@ from scipy import ndimage, signal
 from basic_pitch import performance_evaluation as ev
 from basic_pitch.performance_hits import RATE, check_hits, compare_hits
 from basic_pitch.performance_pitch import _LEAD_RATE
+from basic_pitch.performance_register import settle_octaves
 from basic_pitch.performance_render import play_tracks
 from basic_pitch.performance_voice import compare_voice, follow_pitch
 from basic_pitch.stem_identity import Passage
@@ -117,7 +118,11 @@ def _hide(features: ev._Features, hidden: np.ndarray) -> ev._Features:
 
 
 def track_melody(wave: np.ndarray, role: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Follow one voice every 10 ms. Return its pitch and the frames where the pitch is clear."""
+    """Follow one voice every 10 ms. Return its pitch and the frames where the pitch is clear.
+
+    Octaves that contradict both the melody around them and their own partials are corrected.
+    """
+    whole = wave
     low, high, width = (30, 330, 2048) if role == "bass" else (80, 1100, 1024)
     if role == "bass":
         wave = signal.sosfiltfilt(signal.butter(4, 500, fs=ev._RATE, output="sos"), wave)
@@ -133,7 +138,7 @@ def track_melody(wave: np.ndarray, role: str) -> Tuple[np.ndarray, np.ndarray]:
     periodic = 2 * np.sum(a * b, axis=1) / (np.sum(a**2 + b**2, axis=1) + 1e-9)
     energy = ndimage.uniform_filter1d(np.mean(wave[: count * ev._HOP].reshape(-1, ev._HOP) ** 2, axis=1), 3)
     clear = (periodic > 0.8) & (energy > max(1e-10, float(np.percentile(energy, 95)) / 250))
-    return ndimage.median_filter(librosa.hz_to_midi(hertz), 5), clear
+    return settle_octaves(whole, (ndimage.median_filter(librosa.hz_to_midi(hertz), 5), clear))
 
 
 def followed(contour: Mapping[str, Any]) -> float:

@@ -42,7 +42,8 @@ def play_tracks(
     """Return audio of some tracks on the song's own clock. Its level is the level in the full mix."""
     import soundfile as sf
 
-    solo = pretty_midi.PrettyMIDI(resolution=midi.resolution, initial_tempo=midi.get_tempo_changes()[1][0])
+    # A copy keeps every tempo, so that each note falls on the same tick as in the saved file.
+    solo = copy(midi)
     # Pretty MIDI sorts and numbers tracks while writing. Work on shallow copies in case two threads share one.
     solo.instruments = [copy(track) for track in tracks]
     with tempfile.TemporaryDirectory() as scratch:

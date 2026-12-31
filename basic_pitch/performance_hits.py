@@ -124,6 +124,11 @@ def _distance(summary: Dict[str, float]) -> float:
     return summary["tone_db"] + 0.6 * summary["decay_db"] + 0.4 * summary["level_db"]
 
 
+def hit_match(summary: Dict[str, Any]) -> float:
+    """Turn a comparison of hits into a score up to 1, so it can stand beside the mix scores."""
+    return round(max(0.0, 1 - _distance(summary) / 30), 4) if summary else 0.0
+
+
 def compare_hits(reference: np.ndarray, played: np.ndarray, part: pretty_midi.Instrument) -> Dict[str, Any]:
     """Compare every strike with the recording, in total and by sound.
 

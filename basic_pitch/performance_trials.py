@@ -6,26 +6,46 @@ edit that is refused leaves no trace in the performance, and the report says why
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 import pretty_midi
 from pretty_midi import Instrument as Track
 from pretty_midi import PrettyMIDI as Midi
-from scipy import ndimage
+from scipy import ndimage, signal
 
 from basic_pitch import performance_evaluation as ev
 from basic_pitch import performance_gestures as gestures
 from basic_pitch.drum_fills import match_fills
 from basic_pitch.performance_attacks import Attack, add_attacks, recover_attacks, restore_pool
 from basic_pitch.performance_file import MELODIC
-from basic_pitch.performance_hits import RATE, _distance, compare_hits
+from basic_pitch.performance_hits import RATE, compare_hits, hit_match
 from basic_pitch.performance_horn import perform_horn
+from basic_pitch.performance_picks import rock_guitars, settle_picks, shift_notes, sound_delay
 from basic_pitch.performance_pulses import join_swells
+from basic_pitch.performance_register import Line, find_harmony, settle_register, sing_harmony
 from basic_pitch.performance_rings import match_level, reverse_hits, ring_kicks
-from basic_pitch.performance_sounds import MixCheck, _average, _harm, _own_tracks, swap_tracks
-from basic_pitch.performance_stems import StemReference, play_stem, renamed, resample
+from basic_pitch.performance_sounds import (
+    MixCheck,
+    _average,
+    _harm,
+    _own_tracks,
+    _set_volume,
+    _voice_track,
+    swap_tracks,
+)
+from basic_pitch.performance_stems import (
+    StemReference,
+    compare_contours,
+    followed,
+    loudness,
+    play_stem,
+    renamed,
+    resample,
+    track_melody,
+)
 from basic_pitch.performance_strikes import (
     align_strikes,
     find_attacks,
@@ -43,6 +63,32 @@ _LABELS = {
     "coverage": "sound coverage",
     "loud": "coverage of loud passages",
     "hits": "hit match",
+    "melody": "melody match",
+    "tone": "tone match",
+}
+_BANDS = (35, 80, 160, 315, 630, 1250, 2500, 5000, 9500, 15000)
+_LATE = 0.06  # A sound that speaks later than this is slow by nature.
+_ACCENTS = (1.0, 0.5, 0.0)
+_DRIVEN = (0.25, 0.35, 0.5, float("inf"))  # Drive guitar notes at least this long, in seconds.
+STYLES = ("default", "rock")
+# Every edit in the order it is tried, and what it looks for. The probe report lists all of them.
+EDITS = {
+    "Joined pulses": "Pieces of one bass swell that were transcribed as separate notes",
+    "Octave of the melody": "Sung and bass notes an octave away from the melody in their stem",
+    "Struck notes": "Picked and struck notes that start away from the attacks in their stem",
+    "Recovered attacks": "Repeated picks that separation moved to another stem or made quieter",
+    "Second voice": "A held harmony above the lead that the lead's own overtones cannot explain",
+    "Rock sounds": "Muted and driven guitars and a picked bass for the same notes",
+    "Siren in one line": "A long effect that was split between stems and notes",
+    "Shots and echoes": "Short falling effects with quieter echoes",
+    "Struck kicks": "Kick hits without a new attack, and kick bodies under other hits",
+    "Hats under kicks": "Hats that sound at the same time as a louder kick",
+    "Hit times": "Drum hits that sound early or late against the drum stem",
+    "Matching hits": "Hits labelled differently from others with the same sound",
+    "Repeated fills": "A fill that returns at another level",
+    "Fading hits": "Hits whose level drifts from the recording",
+    "Kick tails": "The held ring of a tuned kick",
+    "Reversed hits": "Tones and noise that swell into a beat",
 }
 
 _Scores = Dict[str, Optional[float]]
@@ -86,52 +132,104 @@ def _verdict(old: Mapping[str, Optional[float]], new: Mapping[str, Optional[floa
         matching = [(scores["coverage"] or 0.0) * (scores["pitch"] or 0.0) for scores in (old, new)]
         if matching[1] > matching[0] + gain:
             lost.remove("pitch")
+    # The pitch match ignores octaves, and a lower note starts more softly. Neither is as plain to
+    # hear as a note in the wrong octave.
+    octave = (new.get("melody") or 0.0) - (old.get("melody") or 0.0)
+    lost -= {key for key in lost if (old[key] or 0.0) - (new[key] or 0.0) < octave / 2}
     # The level and tone of each hit also depend on the kit, so allow them a little more.
     if "hits" in lost and (new["hits"] or 0.0) >= (old["hits"] or 0.0) - 2 * loss:
         lost.remove("hits")
     for key in old:
         if key in lost:
             return f"Lower {_LABELS[key]} against its stem"
-    means = [_average([value for key, value in scores.items() if key != "loud"]) for scores in (old, new)]
-    if means[1] < means[0] + gain:
+    if "tone" in old and (new["tone"] or 0.0) < (old["tone"] or 0.0) + 0.002:
+        return "No closer in tone to its stem"
+    if _closeness(new) < _closeness(old) + gain:
         return "No clear gain against its stem"
     return None
 
 
+def _closeness(scores: Mapping[str, Optional[float]]) -> float:
+    return _average([value for key, value in scores.items() if key != "loud"])
+
+
+def _worse(old: Mapping[str, Optional[float]], new: Mapping[str, Optional[float]]) -> Optional[str]:
+    """Say how a change harms the full mix, or return None."""
+    reason = _harm(old, new)
+    if reason is None and _average(list(new.values())) < _average(list(old.values())):
+        reason = "Further from the recording in the full mix"
+    return reason
+
+
+def _shares(wave: np.ndarray, rate: int) -> np.ndarray:
+    """Return how a sound spreads over nine bands. The level cancels out, and so does the exact pitch."""
+    frequency, power = signal.welch(wave, rate, nperseg=min(4096, len(wave)))
+    bands = [float(power[(frequency >= a) & (frequency < b)].sum()) for a, b in zip(_BANDS, _BANDS[1:])]
+    return np.asarray(np.sqrt(np.array(bands) / max(sum(bands), 1e-12)))
+
+
+class _Heard(NamedTuple):
+    """A render of a stem's tracks, with what can be measured before choosing a passage."""
+
+    wave: np.ndarray
+    features: ev._Features
+    line: Optional[Line]
+
+
 @dataclass(frozen=True)
 class _Solo:
-    """The recording that a group of tracks must match. Drums also have attacks to listen to."""
+    """The recording that a group of tracks must match. Drums also have attacks to listen to.
+
+    With a line, compare the melody in its own octave. With shares, compare the tone.
+    """
 
     names: Tuple[str, ...]
     ref: ev._Features
     wide: Optional[np.ndarray] = None
     attacks: Sequence[float] = ()
+    line: Optional[Line] = None
+    role: str = "melody"
+    shares: Optional[np.ndarray] = None
 
-    def _play(self, midi: Midi) -> np.ndarray:
+    def play(self, midi: Midi) -> np.ndarray:
         tracks = [track for track in midi.instruments if track.name in self.names and track.notes]
         return play_stem(midi, tracks, len(self.ref.active))
 
-    def compare(self, old: Midi, new: Midi) -> Tuple[_Scores, _Scores, np.ndarray, Optional[str]]:
-        """Measure two versions where they differ. Also return the blocks heard, and any objection.
+    def compare(
+        self, old: Midi, new: Midi, wave: Optional[np.ndarray] = None
+    ) -> Tuple[_Scores, _Scores, np.ndarray, Optional[str], float]:
+        """Measure two versions where they differ. Also return the blocks heard, any objection and
+        the change of level in dB, because a louder part can pass for a better one in the mix.
 
         A repaired fill is lost in the average of a whole song. Unless the change is everywhere,
-        listen only to the passages that it touches.
+        listen only to the passages that it touches. Pass the wave of the old version if it is known.
         """
         with ThreadPoolExecutor(2) as pool:
-            waves = list(pool.map(self._play, (old, new)))
+            waves = list(pool.map(self.play, (old, new) if wave is None else (new,)))
+        waves = waves if wave is None else [wave, *waves]
         blocks = _differ(waves[0], waves[1], len(self.ref.chroma))
         sounding = np.count_nonzero(_crop(self.ref, blocks).active)
         whole = bool(sounding > 0.5 * np.count_nonzero(self.ref.active))
         if whole:
             blocks = np.ones_like(blocks)
-        before, after = (self._measure(wave, blocks) for wave in waves)
-        return before, after, blocks, _verdict(before, after, whole)
+        before, after = (self.measure(self.hear(sound), blocks) for sound in waves)
+        change = loudness(waves[1], RATE) - loudness(waves[0], RATE)
+        return before, after, blocks, _verdict(before, after, whole), round(change, 2)
 
-    def _measure(self, wave: np.ndarray, blocks: np.ndarray) -> _Scores:
-        played = ev._features(resample(wave, RATE, ev._RATE), len(self.ref.active))
+    def hear(self, wave: np.ndarray) -> _Heard:
+        low = resample(wave, RATE, ev._RATE)
+        line = track_melody(low, self.role) if self.line is not None else None
+        return _Heard(wave, ev._features(low, len(self.ref.active)), line)
+
+    def measure(self, heard: _Heard, blocks: np.ndarray) -> _Scores:
+        wave, played, line = heard
         scores = _score(self.ref, played, blocks)
         loud = _crop(self.ref, blocks).prominent
         scores["loud"] = round(float(_crop(played, blocks).active[loud].mean()), 4) if loud.any() else None
+        if self.line is not None and line is not None:
+            scores["melody"] = followed(compare_contours(self.line, line, np.repeat(blocks, ev._PITCH_STEP)))
+        if self.shares is not None:
+            scores["tone"] = round(float(np.dot(self.shares, _shares(wave, RATE))), 4)
         if self.wide is None:
             return scores
         del scores["pitch"]
@@ -140,8 +238,25 @@ class _Solo:
         probe = Track(0, is_drum=True)
         probe.notes = [pretty_midi.Note(100, 38, time, time + 0.05) for time in near]
         if near:
-            scores["hits"] = round(max(0.0, 1 - _distance(compare_hits(self.wide, wave, probe)) / 30), 4)
+            scores["hits"] = hit_match(compare_hits(self.wide, wave, probe))
         return scores
+
+
+@dataclass
+class _Edit:
+    """New tracks, the measurements so far, the blocks they change and any objection."""
+
+    new: Sequence[Track]
+    trial: Dict[str, Any]
+    blocks: np.ndarray
+    reason: Optional[str]
+
+
+def _with(midi: Midi, tracks: Sequence[Track]) -> Midi:
+    """Replace the tracks with the same names, and add the rest."""
+    for track in tracks:
+        midi = swap_tracks(midi, [track.name], [track])
+    return midi
 
 
 class Trials:
@@ -158,39 +273,78 @@ class Trials:
         """The length of one MIDI tick in the saved file."""
         return 60 / float(self.midi.get_tempo_changes()[1][0] * self.midi.resolution)
 
+    def listen(self) -> ev._Features:
+        """Return the full mix as it is now."""
+        if self.heard is None:
+            self.heard = self.check.listen(self.midi)
+        return self.heard
+
     def attempt(self, name: str, solo: _Solo, new: Sequence[Track], details: Mapping[str, Any]) -> bool:
         """Play one edit alone and in the mix. Keep it if it helps alone and does no harm in the mix.
 
         The new tracks replace those with the same names, or join the performance.
         """
+        return self.keep([[self.alone(name, solo, new, details)]])[0] is not None
+
+    def alone(
+        self,
+        name: str,
+        solo: _Solo,
+        new: Sequence[Track],
+        details: Mapping[str, Any],
+        wave: Optional[np.ndarray] = None,
+    ) -> _Edit:
+        """Play one edit against its own stem. The wave is the stem's part as it is now, if known."""
         names = [track.name for track in new]
-        candidate = self.midi
-        for track in new:
-            candidate = swap_tracks(candidate, [track.name], [track])
-        before, after, blocks, reason = solo.compare(self.midi, candidate)
+        before, after, blocks, reason, change = solo.compare(self.midi, _with(self.midi, new), wave)
         seconds = round(np.count_nonzero(blocks) * ev._PITCH_STEP / 100, 1)
-        trial = {"edit": name, "track": names[0], **details, "seconds": seconds}
+        trial = {"edit": name, "track": names[0], **details, "seconds": seconds, "level_change_db": change}
         if len(names) > 1:
             trial["tracks"] = names
         trial["stem"] = {"before": before, "after": after}
+        return _Edit(new, trial, blocks, reason)
+
+    def keep(self, edits: Sequence[Sequence[_Edit]]) -> List[Optional[_Edit]]:
+        """Play the edits that passed alone in the full mix. Report on each, and return those that stay.
+
+        An edit is a list of versions, with the best one first. Try the best ones together. A part
+        that moves onto the recording's clock on its own can clash with the parts that are still
+        late. If they fail together, try each edit by itself, down to its last version.
+        """
+        ready = [versions[0] for versions in edits if versions[0].reason is None]
+        together = len(ready) > 1 and self._mix(ready) is None
+        kept: List[Optional[_Edit]] = []
+        for versions in edits:
+            chosen = versions[0] if together and versions[0].reason is None else None
+            for version in versions if not together else ():
+                version.reason = version.reason or self._mix([version])
+                if version.reason is None:
+                    chosen = version
+                    break
+            told = chosen or versions[0]
+            if together and chosen:
+                told.trial["together"] = [other.trial["track"] for other in ready]
+            reason = told.reason or "Closer alone, and no worse in the mix"
+            self.report.append({**told.trial, "accepted": chosen is not None, "reason": reason})
+            kept.append(chosen)
+        return kept
+
+    def _mix(self, edits: Sequence[_Edit]) -> Optional[str]:
+        """Put edits in the performance unless the full mix suffers. Then say how."""
+        candidate = _with(self.midi, [track for edit in edits for track in edit.new])
         voices = [sum(bool(t.notes) and not t.is_drum for t in midi.instruments) for midi in (self.midi, candidate)]
         if voices[1] > max(MELODIC, voices[0]):
-            reason = "No MIDI channel is free for another track"
+            return "No MIDI channel is free for another track"
+        current, heard, ref = self.listen(), self.check.listen(candidate), self.check.ref
+        # The average of a whole song would hide harm in the passage that a short edit changes.
+        blocks = np.any([edit.blocks for edit in edits], axis=0)
+        old, new = _score(ref, current, blocks), _score(ref, heard, blocks)
+        for edit in edits:
+            edit.trial["mix"] = {"before": old, "after": new}
+        reason = _worse(old, new)
         if reason is None:
-            if self.heard is None:
-                self.heard = self.check.listen(self.midi)
-            heard, ref = self.check.listen(candidate), self.check.ref
-            # The average of a whole song would hide harm in the passage that a short edit changes.
-            old_mix, new_mix = _score(ref, self.heard, blocks), _score(ref, heard, blocks)
-            trial["mix"] = {"before": old_mix, "after": new_mix}
-            reason = _harm(old_mix, new_mix)
-            if reason is None and _average(list(new_mix.values())) < _average(list(old_mix.values())):
-                reason = "Further from the recording in the full mix"
-            if reason is None:
-                self.midi, self.heard = candidate, heard
-        accepted = reason is None
-        self.report.append({**trial, "accepted": accepted, "reason": reason or "Closer alone, and no worse in the mix"})
-        return accepted
+            self.midi, self.heard = candidate, heard
+        return reason
 
 
 def _heard_elsewhere(references: Sequence[StemReference], found: Sequence[Attack]) -> List[StemReference]:
@@ -254,6 +408,180 @@ def _join_pulses(trials: Trials, references: Sequence[StemReference]) -> None:
         new = join_swells(track, item.samples, item.rate)
         if new is not track:
             trials.attempt("Joined pulses", solo, [new], {"joined": len(track.notes) - len(new.notes)})
+
+
+def _louder(track: Track, change: float) -> Track:
+    """Return the track louder by some dB, so that a new sound is not chosen for its level."""
+    # A channel's level follows 40 log10(volume / 127), and starts at 100.
+    volume = next((c.value for c in track.control_changes if c.number == 7), 100)
+    return _set_volume(track, int(np.clip(round(volume * 10 ** (change / 40)), 1, 127)))
+
+
+def _on_the_beat(midi: Midi, track: Track, level: float, frames: int) -> Tuple[Track, float]:
+    """Start the notes earlier by the delay of their sound, and set a level. Return the delay in ms."""
+    wave = play_stem(midi, [track], frames)
+    delay = sound_delay(track, ev._features(resample(wave, RATE, ev._RATE), frames).attacks)
+    timed = shift_notes(track, delay if abs(delay) < _LATE else 0.0)
+    return _louder(timed, level - loudness(wave, RATE)), round(1000 * delay, 1)
+
+
+def _settle_register(trials: Trials, references: Sequence[StemReference]) -> None:
+    """Move sung and bass notes that play an octave away from their stem's melody.
+
+    Play every move at once, then keep the phrases that are closer alone and no worse in the mix.
+    """
+    for item in references:
+        if item.stem not in ("vocals", "bass") or item.stem == "vocals" and item.sung is False:
+            continue
+        tracks = [track for track in _own_tracks(item, trials.midi) if not track.is_drum]
+        role = "bass" if item.stem == "bass" else "melody"
+        low = resample(item.samples, item.rate, ev._RATE)
+        line = track_melody(low, role) if tracks else (np.zeros(0), np.zeros(0, dtype=bool))
+        solo = _Solo(tuple(track.name for track in tracks), ev._features(low), line=line, role=role)
+        for track in tracks:
+            new = settle_register(track, line)
+            if new is not track:
+                chosen, proposed = _choose_phrases(trials, solo, track, new)
+                kept = sum(a.pitch != b.pitch for a, b in zip(track.notes, chosen.notes))
+                # If no phrase passed, report on all of them.
+                details = {"changed": kept or proposed, "proposed": proposed}
+                trials.attempt("Octave of the melody", solo, [chosen if kept else new], details)
+
+
+def _choose_phrases(trials: Trials, solo: _Solo, old: Track, new: Track) -> Tuple[Track, int]:
+    """Return the old part with only the moved phrases that measure better, and the number of moved notes."""
+    moved = sorted(
+        (i for i, note in enumerate(old.notes) if note.pitch != new.notes[i].pitch), key=lambda i: old.notes[i].start
+    )
+    phrases: List[List[int]] = []
+    for i in moved:
+        if phrases and old.notes[i].start - old.notes[phrases[-1][-1]].end < 1:
+            phrases[-1].append(i)
+        else:
+            phrases.append([i])
+    candidate = _with(trials.midi, [new])
+    alone = [solo.hear(solo.play(midi)) for midi in (trials.midi, candidate)]
+    mixes = [trials.listen(), trials.check.listen(candidate)]
+    result = copy(old)
+    result.notes = list(old.notes)
+    for phrase in phrases:
+        blocks = np.zeros(len(solo.ref.chroma), dtype=bool)
+        start, end = old.notes[phrase[0]].start - 0.2, max(old.notes[i].end for i in phrase) + 0.4
+        blocks[max(0, int(start * 100) // ev._PITCH_STEP) : int(end * 100) // ev._PITCH_STEP + 1] = True
+        before, after = (solo.measure(heard, blocks) for heard in alone)
+        mix = [_score(trials.check.ref, heard, blocks) for heard in mixes]
+        if _verdict(before, after, False) is None and _worse(mix[0], mix[1]) is None:
+            for i in phrase:
+                result.notes[i] = new.notes[i]
+    return result, len(moved)
+
+
+def _strike_notes(trials: Trials, references: Sequence[StemReference]) -> None:
+    """Begin picked and struck notes at the attacks of their stem, all parts on the same clock."""
+    edits = []
+    for item in references:
+        tracks = [track for track in _own_tracks(item, trials.midi) if not track.is_drum]
+        # A singer connects syllables, so an attack inside a sung line is not a new note.
+        if not tracks or item.stem == "vocals" and item.sung is not False:
+            continue
+        ref = ev._features(resample(item.samples, item.rate, ev._RATE))
+        count = len(ref.active)
+        solo = _Solo(tuple(track.name for track in tracks), ref)
+        with ThreadPoolExecutor(3) as pool:
+            waves = list(pool.map(lambda track: play_stem(trials.midi, [track], count), tracks))
+
+        def audition(option: Tuple[float, bool]) -> Optional[_Edit]:
+            changed, late, fewer = [], [], 0
+            for old, wave in zip(tracks, waves):
+                new = settle_picks(old, ref.attacks, *option)
+                if new is not old:
+                    fewer += len(old.notes) - len(new.notes)
+                    new, delay = _on_the_beat(trials.midi, new, loudness(wave, RATE), count)
+                    changed.append(new)
+                    late.append(delay)
+            if not changed:
+                return None
+            details = {"joined" if fewer > 0 else "added": abs(fewer), "sound_delay_ms": late, "accents": option[0]}
+            return trials.alone("Struck notes", solo, changed, details, np.sum(waves, axis=0))
+
+        # Full accents suit most parts. A bass that fades between them needs a smaller range.
+        options = [
+            (accent, renew) for renew in ((True, False) if item.stem == "bass" else (False,)) for accent in _ACCENTS
+        ]
+        with ThreadPoolExecutor(3) as pool:
+            found = [edit for edit in pool.map(audition, options) if edit is not None]
+        if found:
+            order = sorted(found, key=lambda edit: -_closeness(edit.trial["stem"]["after"]))
+            edits.append([edit for edit in order if edit.reason is None] or order[:1])
+    trials.keep(edits)
+
+
+def _add_harmony(trials: Trials, references: Sequence[StemReference]) -> List[StemReference]:
+    """Give a second voice in the vocal stem its own track."""
+    item = next((r for r in references if r.stem == "vocals" and r.sung is not False), None)
+    tracks = [track for track in _own_tracks(item, trials.midi) if not track.is_drum]
+    if item is None or not tracks:
+        return list(references)
+    lead = _voice_track(item, trials.midi) or tracks[0]
+    low = resample(item.samples, item.rate, ev._RATE)
+    extra = sing_harmony(lead, find_harmony(low, track_melody(low, "melody"), lead.notes))
+    if extra is None or any(track.name == extra.name for track in trials.midi.instruments):
+        return list(references)
+    solo = _Solo((*(track.name for track in tracks), extra.name), ev._features(low))
+    details = {"added": len(extra.notes), "times": [round(note.start, 2) for note in extra.notes]}
+    if not trials.attempt("Second voice", solo, [extra], details):
+        return list(references)
+    return [renamed(r, (*r.after, extra.name)) if r is item else r for r in references]
+
+
+def _play_rock(trials: Trials, references: Sequence[StemReference]) -> List[StemReference]:
+    """Try muted and driven guitars with a picked bass. The notes stay as they are."""
+    edits = []
+    for item in references:
+        family = {"guitar": range(24, 32), "bass": range(32, 40)}.get(item.stem, range(0))
+        tracks = [track for track in _own_tracks(item, trials.midi) if not track.is_drum]
+        track = next((track for track in tracks if track.program in family), None)
+        if track is None:
+            continue
+        if item.stem == "guitar":
+            options = [rock_guitars(track, hold) for hold in _DRIVEN]
+        else:
+            options = [[copy(track)]]
+            options[0][0].program = 34
+        ref = ev._features(resample(item.samples, item.rate, ev._RATE))
+        size = len(ref.active) * RATE // 100
+        wide = resample(item.samples, item.rate, RATE)[:size]
+        names = {t.name for t in tracks} | {part.name for option in options for part in option}
+        solo = _Solo(tuple(sorted(names)), ref, shares=_shares(wide, RATE))
+        now, count = solo.play(trials.midi), len(ref.active)
+        level = loudness(play_stem(trials.midi, [track], count), RATE)
+
+        def delay(part: Track, program: int) -> float:
+            same = copy(part)
+            same.program = program
+            return _on_the_beat(trials.midi, same, level, count)[1]
+
+        def audition(option: List[Track]) -> _Edit:
+            # Another sound can speak sooner or later. Keep each note as late as it sounds now. Curves
+            # with a value every 10 ms cannot show a smaller difference, and it would blur a chord.
+            late = [delay(part, part.program) - delay(part, track.program) for part in option]
+            option = [shift_notes(part, ms / 1000 if 3 < abs(ms) < 30 else 0.0) for part, ms in zip(option, late)]
+            gain = level - loudness(play_stem(trials.midi, option, count), RATE)
+            sounds = {part.name: pretty_midi.program_to_instrument_name(part.program) for part in option}
+            details = {"sounds": sounds, "sound_delay_ms": [round(ms, 1) for ms in late]}
+            return trials.alone("Rock sounds", solo, [_louder(part, gain) for part in option], details, now)
+
+        with ThreadPoolExecutor(3) as pool:
+            found = list(pool.map(audition, options))
+        # The options come with the most driven one first. If all are refused, report the closest in tone.
+        closest = max(found, key=lambda edit: edit.trial["stem"]["after"]["tone"] or 0.0)
+        edits.append([edit for edit in found if edit.reason is None] or [closest])
+    result = list(references)
+    for edit in trials.keep(edits):
+        parts = [part.name for part in edit.new] if edit else []
+        if len(parts) > 1:
+            result = [renamed(r, (*r.after, *parts[1:])) if parts[0] in r.after else r for r in result]
+    return result
 
 
 def _trace_effects(trials: Trials, references: Sequence[StemReference]) -> List[StemReference]:
@@ -343,15 +671,23 @@ def _settle_drums(trials: Trials, references: Sequence[StemReference]) -> List[S
 
 
 def try_edits(
-    midi: Midi, references: Sequence[StemReference], check: MixCheck
+    midi: Midi, references: Sequence[StemReference], check: MixCheck, style: str = "default"
 ) -> Tuple[Midi, List[StemReference], List[Dict[str, Any]]]:
-    """Join split bass notes, recover lost attacks, trace effects and settle the drum hits.
+    """Correct octaves and attacks, recover lost notes, trace effects and settle the drum hits.
 
-    Return the performance, its stems and a report of every edit.
+    The rock style also tries other guitar and bass sounds for the same notes. Return the
+    performance, its stems and a report of every edit.
     """
+    if style not in STYLES:
+        raise ValueError(f"Unknown render style: {style}")
     trials = Trials(midi, check)
     _join_pulses(trials, references)
+    _settle_register(trials, references)
+    _strike_notes(trials, references)
     references = _recover(trials, references)
+    references = _add_harmony(trials, references)
+    if style == "rock":
+        references = _play_rock(trials, references)
     references = _trace_effects(trials, references)
     references = _settle_drums(trials, references)
     return trials.midi, references, trials.report
