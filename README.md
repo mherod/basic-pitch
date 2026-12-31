@@ -92,7 +92,8 @@ The same folder contains
 - `performance.mid`, `performance.mp3` and individual MIDI files in `parts/`
 - `before.mid`, `before.mp3` and `comparison.mp3`, which plays each excerpt A then B
 - `performance.csv` with the played notes, `riffs.json` with repeated phrases and
-  `review.json` with audio measurements, listening cues, track changes, short high notes and overlaps
+  `review.json` with audio measurements, tested corrections, listening cues, track changes, short high
+  notes and overlaps
 - `package.zip` with the offline player, MIDI, renders and reports. Extract the
   whole archive before opening the page.
 - `source.mp3`, a local copy of the recording kept outside the ZIP. Existing
@@ -118,7 +119,8 @@ timeline. It also plays comparable vocal, guitar and piano parts separately
 against the existing separated stems, so strong drum hits cannot hide a late
 vocal. No second separation is needed. The evaluator flags up to five passages
 in **Passages to check** and saves the measurements under `evaluation` in
-`review.json`. It leaves the MIDI unchanged.
+`review.json`. These describe the final performance, after any
+[corrections](#correct-passages-that-measure-better).
 
 - **Attack match** measures how closely rises in three frequency bands line up.
   **Attack offset** searches up to 150 ms either way in 10 ms steps. A positive
@@ -143,6 +145,28 @@ FluidSynth. Omitting `-o` prints the report to standard output.
 ```bash
 python -m basic_pitch.performance_recheck song.webm earlier.mid revised.mp3 -o comparison.json
 ```
+
+### Correct passages that measure better
+
+When an isolated vocal, guitar or piano part is consistently early, late or off
+pitch, the package tries a small edit to B. It tests up to four passages per
+song. An edit moves whole notes by 40 to 120 ms, or by one or two semitones,
+together with their pitch bends and expression. Phrases without a clean gap at
+each end are left alone.
+
+Each edit is rendered and measured again, first on its own and then in the full
+mix. It stays only if both come closer to the recording and no other measure
+gets noticeably worse. Later edits are compared with the last version kept.
+A is never edited.
+
+The MIDI, parts, CSV, renders, repeated phrases and cues all describe the
+corrected performance. The player lists each attempt under **Correction pass**,
+and `corrections` in `review.json` gives the measurements and the reason it was
+kept or rejected. Rejected edits are not included in any export.
+
+Use `--no-corrections` to keep the arrangement as it is, or `--tune-strength 0`
+to allow timing edits only. In Python, pass `corrections=False` to
+`predict_multitrack_and_save`.
 
 ### Render a General MIDI performance
 
@@ -341,6 +365,7 @@ All upstream flags remain unchanged. This fork adds:
 | `--save-stems` | flag | `False` | Save separated stereo stem WAVs to `<output_dir>/<name>_stems/`. |
 | `--save-stem-midis` | flag | `False` | Also save individual `<name>_<stem>_basic_pitch.mid` files. |
 | `--no-drums` | flag | `False` | Omit the GM Channel 10 drum track in multi-track mode. |
+| `--no-corrections` | flag | off | Skip the measured timing and pitch edits. Requires `--performance-package`. |
 | `--detect-sound` | `airhorn`, `telephone`, `whinny` (repeatable) | none | Give each detected sound its own MIDI track. |
 | `--save-effect-samples` | flag | off | Export detected telephone and whinny clips with sampler MIDI, WAV, SFZ, SF2 and CSV files. |
 | `--refine-rhythm` | flag | off | Check automatic tempo against syncopated drums and collapse duplicate labels on recurring drum samples. |

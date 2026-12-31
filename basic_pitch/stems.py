@@ -751,7 +751,7 @@ def predict_multitrack(
         _restore_picking(results, stems_audio, stems_sr, resolved_tempo, profiles["guitar"])
     resolution = 220
     if performance:
-        from basic_pitch.performance import RESOLUTION, arrange, performance_events
+        from basic_pitch.performance import RESOLUTION, arrange
 
         resolution = RESOLUTION
         protected = {clip.stem for clip in clips}
@@ -790,24 +790,29 @@ def predict_multitrack(
                 if original.notes and final.notes and original.name == final.name:
                     on_reference(original.name, stems_audio[key], stems_sr)
         for name, part in changes.items():
-            played_notes = performance_events(part)
             result = results.get(name, StemTranscriptionResult(name, part, [], tonality=tonality))
-            # An earlier review described the split notes and their old track name.
-            # Reanalyse the played gestures without applying a second pitch correction.
-            if not part.is_drum:
-                _, result.riffs = review_repeats(
-                    played_notes,
-                    find_riffs(played_notes, resolved_tempo),
-                    part.name,
-                    name in ("lead", "bass", "vocals"),
-                )
-            results[name] = replace(result, instrument=part, note_events=played_notes)
-            print(f"Performance: {part.name} ({len(played_notes)} notes)")
+            results[name] = replay_result(result, part, resolved_tempo)
+            print(f"Performance: {part.name} ({len(results[name].note_events)} notes)")
     merged_midi = merge_stem_instruments(list(results.values()), midi_tempo=resolved_tempo, resolution=resolution)
     return results, merged_midi
 
 
-def _riff_report(results: Mapping[str, StemTranscriptionResult], midi: pretty_midi.PrettyMIDI) -> Dict[str, Any]:
+def replay_result(result: StemTranscriptionResult, part: pretty_midi.Instrument, bpm: float) -> StemTranscriptionResult:
+    """Describe the played gestures without applying a second pitch correction.
+
+    An earlier review described the notes before they were split, renamed or moved.
+    """
+    from basic_pitch.performance import performance_events
+
+    notes = performance_events(part)
+    riffs = result.riffs
+    if not part.is_drum:
+        monophonic = result.stem_name in ("lead", "bass", "vocals")
+        _, riffs = review_repeats(notes, find_riffs(notes, bpm), part.name, monophonic)
+    return replace(result, instrument=part, note_events=notes, riffs=riffs)
+
+
+def riff_report(results: Mapping[str, StemTranscriptionResult], midi: pretty_midi.PrettyMIDI) -> Dict[str, Any]:
     groups = [asdict(group) for result in results.values() for group in result.riffs]
     report: Dict[str, Any] = dict(riffs=groups, bpm=float(midi.get_tempo_changes()[1][0]))
     piano = results.get("piano")
@@ -863,8 +868,13 @@ def predict_multitrack_and_save(
     performance: bool = False,
     render_mp3: bool = False,
     performance_package: bool = False,
+    corrections: bool = True,
 ) -> None:
-    """Save transcriptions. performance_package bundles an A/B review and implies performance and MP3."""
+    """Save transcriptions. performance_package bundles an A/B review and implies performance and MP3.
+
+    With corrections, the package keeps small timing and pitch edits that bring playback closer to
+    the recording. A tuning strength of zero leaves pitches alone.
+    """
     out_dir = pathlib.Path(output_directory)
     if performance_package:
         from basic_pitch.performance_package import check_destinations, save_package
@@ -949,17 +959,19 @@ def predict_multitrack_and_save(
                 first_pass[0],
                 merged_midi,
                 stem_results,
-                _riff_report(stem_results, merged_midi),
+                riff_report(stem_results, merged_midi),
                 sonification_samplerate,
                 sonify_midi,
                 overwrite,
                 _detected_sounds(stem_results, sound_labels) if sound_labels else None,
                 references=references,
+                corrections=corrections,
+                allow_pitch=auto_tune_strength != 0,
             )
             continue
 
         if review_riffs or refine_riffs:
-            review = _riff_report(stem_results, merged_midi)
+            review = riff_report(stem_results, merged_midi)
             review_path.write_text(json.dumps(review, indent=2) + "\n", encoding="utf-8")
             print(f"Saved {len(review['riffs'])} repeated phrases to {review_path}")
 

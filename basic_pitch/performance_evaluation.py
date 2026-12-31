@@ -28,6 +28,10 @@ class _Features:
     chroma: np.ndarray
 
 
+# The recorded part, then its solo in A and in B, by track name.
+Evidence = Dict[str, Tuple[_Features, _Features, _Features]]
+
+
 def _decode(path: Path) -> np.ndarray:
     """Use the same decoder for the original, including WebM, and both renders."""
     if not path.is_file():
@@ -271,8 +275,12 @@ def evaluate_parts(
     references: Mapping[str, Tuple[np.ndarray, int]],
     before: pretty_midi.PrettyMIDI,
     after: pretty_midi.PrettyMIDI,
-) -> None:
-    """Use the original separation to reveal problems masked by other instruments."""
+) -> Evidence:
+    """Use the original separation to reveal problems masked by other instruments.
+
+    Return the measured features of each compared part, so a correction can reuse them.
+    """
+    evidence: Evidence = {}
     windows = list(report["issues"])
     for name, (samples, rate) in references.items():
         old = [p for p in before.instruments if p.name == name]
@@ -285,7 +293,9 @@ def evaluate_parts(
             continue
         a = _solo(before, old[0], len(ref.active))
         b = _solo(after, new[0], len(ref.active))
+        evidence[name] = (ref, a, b)
         part = _compare(ref, a, b, name)
         report["parts"][name] = part
         windows.extend(part["issues"])
     report["issues"] = _select(windows)
+    return evidence

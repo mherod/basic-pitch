@@ -50,6 +50,7 @@ def test_unchanged_performance_has_a_fallback_cue(tmp_path: Path) -> None:
     page = output.read_text(encoding="utf-8")
     assert "Both versions match" in page and "First passage" in page
     assert "0:00.0" in page and "125.5 BPM" in page
+    assert "Correction pass" not in page
 
 
 def test_evaluation_shows_playable_passages_and_local_source_only_when_requested(tmp_path: Path) -> None:
@@ -101,3 +102,65 @@ def test_empty_evaluation_has_no_invented_issue_cues(tmp_path: Path) -> None:
     page = output.read_text(encoding="utf-8")
     assert "No passages flagged" in page and page.count("data-time=") == 1
     assert "<details>" not in page and "source.mp3" not in page
+
+
+def test_corrections_use_shared_player_without_publishing_rejected_audio(tmp_path: Path) -> None:
+    output = tmp_path / "index.html"
+    attempt = {
+        "part": "Lead <1>",
+        "kind": "timing",
+        "start": 70.2,
+        "duration": 3.2,
+        "amount": -40,
+        "accepted": True,
+        "reason": "Closer attacks",
+    }
+    rejected = {
+        **attempt,
+        "kind": "pitch",
+        "amount": 1,
+        "accepted": False,
+        "reason": "No gain </script><script>unsafe</script>",
+        "start": 92.0,
+        "before": {"pitch": 0.5},
+        "after": {"pitch": 0.3},
+    }
+    review = {
+        "bpm": 120,
+        "duration": 3.1,
+        "changed": True,
+        "cues": [],
+        "tracks": {},
+        "corrections": {"enabled": True, "attempts": [attempt, rejected]},
+    }
+    for local in (False, True):
+        write_review_page(output, "Session", review, local_source=local)
+        page = output.read_text(encoding="utf-8")
+        assert "<summary>Correction pass · 1 kept · 1 rejected</summary>" in page
+        assert 'data-time="70.2" data-duration="3.2"' in page and "1:10.2" in page
+        assert 'data-time="92.0" data-duration="3.2"' in page and "1:32.0" in page
+        assert "Kept · Lead &lt;1&gt; · 40 ms earlier" in page and "Closer attacks" in page
+        assert "Rejected · Lead &lt;1&gt; · 1 semitone higher" in page and "No gain &lt;" in page
+        assert "Rejected edits are never included in playback" in page
+        assert page.count("<script>") == 1 and page.count("<audio ") == (3 if local else 2)
+        assert ("source.mp3" in page) == local
+
+
+def test_corrections_distinguish_disabled_and_no_proposals(tmp_path: Path) -> None:
+    output = tmp_path / "index.html"
+    for enabled, status in ((False, "Off"), (True, "No changes proposed")):
+        write_review_page(
+            output,
+            "Session",
+            {
+                "bpm": 120,
+                "duration": 3.1,
+                "changed": False,
+                "cues": [{"start": 0, "tracks": []}],
+                "tracks": {},
+                "corrections": {"enabled": enabled, "attempts": []},
+            },
+        )
+        page = output.read_text(encoding="utf-8")
+        assert f"Correction pass · {status}" in page
+        assert page.count("data-time=") == 1 and "<details" not in page

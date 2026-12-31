@@ -3,7 +3,7 @@
 import json
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import numpy as np
@@ -12,14 +12,13 @@ import pretty_midi
 from basic_pitch.inference import save_note_events
 from basic_pitch.performance import performance_events
 from basic_pitch.performance_comparison import render_comparison, transcode_source
-from basic_pitch.performance_evaluation import evaluate_audio, evaluate_parts
+from basic_pitch.performance_corrections import correct_performance
+from basic_pitch.performance_evaluation import Evidence, evaluate_audio, evaluate_parts
 from basic_pitch.performance_page import write_review_page
 from basic_pitch.performance_render import render_performances
 from basic_pitch.performance_review import review_performance
 from basic_pitch.sound_events import SoundEvent, save_sound_events
-
-if TYPE_CHECKING:
-    from basic_pitch.stems import StemTranscriptionResult
+from basic_pitch.stems import StemTranscriptionResult, replay_result, riff_report
 
 
 def _destination(source: Path, output: Path) -> Path:
@@ -80,34 +79,84 @@ def _publish(stage: Path, target: Path, overwrite: bool) -> None:
         print(f"Removed {file}, which the new arrangement no longer includes")
 
 
+def _evaluate(
+    source: Path,
+    stage: Path,
+    references: Optional[Mapping[str, Tuple[np.ndarray, int]]],
+    before: pretty_midi.PrettyMIDI,
+    after: pretty_midi.PrettyMIDI,
+) -> Tuple[Dict[str, Any], Evidence]:
+    """Measure the staged renders, then each part with a comparable stem."""
+    report = evaluate_audio(source, stage / "before.mp3", stage / "performance.mp3")
+    return report, evaluate_parts(report, references, before, after) if references else {}
+
+
 def save_package(
     source: Path,
     output: Path,
     before: pretty_midi.PrettyMIDI,
     after: pretty_midi.PrettyMIDI,
-    parts: Mapping[str, "StemTranscriptionResult"],
+    parts: Mapping[str, StemTranscriptionResult],
     riffs: Dict[str, Any],
     sample_rate: int,
     wav: bool,
     overwrite: bool,
     sounds: Optional[Sequence[SoundEvent]] = None,
     references: Optional[Mapping[str, Tuple[np.ndarray, int]]] = None,
+    corrections: bool = True,
+    allow_pitch: bool = True,
 ) -> None:
-    """Keep the source recording separate from the rendered comparison and its portable archive."""
+    """Keep the source recording separate from the rendered comparison and its portable archive.
+
+    With corrections, test small edits on the parts in references. Every exported file
+    describes the final performance, including any edits that were kept.
+    """
     target = _destination(source, output)
     if not after.instruments:
         raise ValueError(f"No playable notes detected in {source.name}")
+    for name, part in parts.items():
+        if part.instrument.notes and ("/" in name or "\\" in name):
+            raise ValueError(f"Invalid stem name: {name}")
     with TemporaryDirectory(dir=output, prefix=".basic-pitch-") as tmp:
         stage = Path(tmp) / "package"
         (stage / "parts").mkdir(parents=True)
+        # A louder arrangement must not make the unchanged bass and drums quieter in B than in A.
+        render_performances(
+            [
+                (before, None, stage / "before.mp3"),
+                (after, stage / "performance.wav" if wav else None, stage / "performance.mp3"),
+            ],
+            sample_rate,
+        )
+        print("Checking the timing and pitch of both renders against the recording...")
+        evaluation, evidence = _evaluate(source, stage, references, before, after)
+        attempts: List[Dict[str, Any]] = []
+        if corrections and evidence:
+            after, attempts = correct_performance(
+                source, before, after, evidence, stage, sample_rate, wav, allow_pitch=allow_pitch
+            )
+        changed = {attempt["part"] for attempt in attempts if attempt["accepted"]}
+        if changed:
+            # The staged audio already plays the kept edits. Bring the measurements and parts into line.
+            evaluation, _ = _evaluate(source, stage, references, before, after)
+            played = {track.name: track for track in after.instruments}
+            tempo = float(after.get_tempo_changes()[1][0])
+            parts = {
+                name: (
+                    replay_result(part, played[part.instrument.name], tempo)
+                    if part.instrument.notes and part.instrument.name in changed
+                    else part
+                )
+                for name, part in parts.items()
+            }
+            riffs = riff_report(parts, after)
+
         before.write(str(stage / "before.mid"))
         after.write(str(stage / "performance.mid"))
         bpm = float(after.get_tempo_changes()[1][0])
         for name, part in parts.items():
             if not part.instrument.notes:
                 continue
-            if "/" in name or "\\" in name:
-                raise ValueError(f"Invalid stem name: {name}")
             solo = pretty_midi.PrettyMIDI(initial_tempo=bpm, resolution=after.resolution)
             solo.instruments.append(part.instrument)
             solo.write(str(stage / "parts" / f"{name}.mid"))
@@ -119,21 +168,13 @@ def save_package(
             save_sound_events(sounds, stage / "sound_events.csv")
         review = review_performance(before, after)
         review.update(
-            bpm=bpm, resolution=after.resolution, notes=len(events), comparison_order=["before", "performance"]
+            bpm=bpm,
+            resolution=after.resolution,
+            notes=len(events),
+            comparison_order=["before", "performance"],
+            corrections={"enabled": corrections, "attempts": attempts},
+            evaluation=evaluation,
         )
-        # A louder arrangement must not make the unchanged bass and drums quieter in B than in A.
-        render_performances(
-            [
-                (before, None, stage / "before.mp3"),
-                (after, stage / "performance.wav" if wav else None, stage / "performance.mp3"),
-            ],
-            sample_rate,
-        )
-        print("Checking the timing and pitch of both renders against the recording...")
-        evaluation = evaluate_audio(source, stage / "before.mp3", stage / "performance.mp3")
-        if references:
-            evaluate_parts(evaluation, references, before, after)
-        review["evaluation"] = evaluation
         for name, data in (("riffs", riffs), ("review", review)):
             (stage / f"{name}.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         render_comparison(
@@ -154,6 +195,9 @@ def save_package(
         transcode_source(source, stage / "source.mp3")
         write_review_page(stage / "index.html", source.stem, review, local_source=True)
         _publish(stage, target, overwrite)
+    if attempts:
+        kept = sum(attempt["accepted"] for attempt in attempts)
+        print(f"Kept {kept} of {len(attempts)} corrections tested against the recording")
     for issue in evaluation["issues"]:
         print(f"Check {issue['part']} at {issue['start']:.1f}s — {issue['reason']}")
     print(f"Saved {len(events)} notes at {bpm:g} BPM. Listen at {target / 'index.html'}")

@@ -82,6 +82,32 @@ when the recording has sound. A dash means there was too little evidence.</p>
 </section></div>"""
 
 
+def _corrections(data: Dict[str, Any]) -> str:
+    attempts = data["attempts"]
+    if not attempts:
+        status = "No changes proposed" if data["enabled"] else "Off"
+        return f'<div class="corrections">Correction pass · {status}</div>'
+    kept = sum(attempt["accepted"] for attempt in attempts)
+    rows = []
+    for attempt in attempts:
+        amount = int(attempt["amount"])
+        if attempt["kind"] == "timing":
+            change = f"{abs(amount)} ms {'earlier' if amount < 0 else 'later'}"
+        else:
+            unit = "semitone" if abs(amount) == 1 else "semitones"
+            change = f"{abs(amount)} {unit} {'lower' if amount < 0 else 'higher'}"
+        status = "Kept" if attempt["accepted"] else "Rejected"
+        label = f"{status} · {attempt['part']} · {change}"
+        rows.append(_cue(float(attempt["start"]), attempt["reason"], attempt["duration"], label))
+    return f"""
+<details class="corrections cues">
+<summary>Correction pass · {kept} kept · {len(attempts) - kept} rejected</summary>
+<p>Select a time to hear that passage in the active version. A is the first pass and B is the final performance.
+Rejected edits are never included in playback.</p>
+{''.join(rows)}
+</details>"""
+
+
 def write_review_page(output: Path, title: str, review: Dict[str, Any], *, local_source: bool = False) -> None:
     """Keep user-supplied strings in escaped text nodes and all media URLs relative."""
     tracks = review["tracks"]
@@ -97,6 +123,7 @@ def write_review_page(output: Path, title: str, review: Dict[str, Any], *, local
             if local_source
             else ""
         ),
+        corrections=_corrections(review["corrections"]) if review.get("corrections") else "",
         evaluation=_evaluation(review["evaluation"]) if review.get("evaluation") else "",
         duration=float(review["duration"]),
         cues="".join(_cue(float(c["start"]), ", ".join(c["tracks"])) for c in review["cues"]),
@@ -135,8 +162,11 @@ p {margin:12px 0 0; color:#c5d3d8; font-size:.86rem}
 section {margin-top:28px}
 .grid {display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.15fr); gap:32px}
 .evaluation {border-bottom:1px solid #cad0cb; padding-bottom:22px}
-.evaluation p {color:#526267; font-size:.83rem}
-.evaluation em {display:block; font-style:normal; font-weight:650}
+.evaluation p,.corrections p {color:#526267; font-size:.83rem}
+.cues em {display:block; font-style:normal; font-weight:650}
+.corrections {padding:14px 0; font-size:.9rem; border-bottom:1px solid #cad0cb; color:#526267}
+.corrections summary {cursor:pointer; font-weight:600; color:#076759}
+.corrections em {color:#17242c}
 .repeat {display:flex; gap:8px; align-items:center; margin-top:12px; font-size:.88rem; cursor:pointer}
 .repeat input {margin:0; width:16px; height:16px; accent-color:#acedd7}
 .repeat span {color:#acedd7; font-variant-numeric:tabular-nums}
@@ -179,6 +209,7 @@ $source_audio
 <p>Switch versions at the same point in the song. A and B share the same bass and drums.</p>
 <p role="alert" hidden>Playback failed. Keep the audio files beside this page and extract the entire ZIP if needed.</p>
 </section>
+$corrections
 $evaluation
 <div class="grid"><section class="cues">
 <h2>$heading</h2>
@@ -239,7 +270,7 @@ for (const cue of cues) cue.onclick = () => {
 };
 repeat.onchange = () => {
   if (!repeat.checked) return;
-  if (!passage) cues[0].click();
+  if (!passage) Array.from(cues).find(cue => !cue.closest('details:not([open])'))?.click();
   else jump(passage.start, true);
 };
 for (const player of document.querySelectorAll('audio')) {

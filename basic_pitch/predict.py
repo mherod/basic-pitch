@@ -209,6 +209,12 @@ def main() -> None:
         help="Run --performance, check both renders against the recording and save MIDI parts, a player and a ZIP.",
     )
     parser.add_argument(
+        "--no-corrections",
+        action="store_true",
+        help="Leave the performance as arranged. By default, --performance-package keeps small timing and pitch edits "
+        "that bring playback closer to the recording.",
+    )
+    parser.add_argument(
         "--render-mp3",
         action="store_true",
         help="Render the performance MIDI with FluidSynth and FFmpeg. Requires --performance.",
@@ -300,6 +306,8 @@ def main() -> None:
         args.performance = True
         if args.model_serialization is None and args.model_path is None and ONNX_PRESENT:
             args.model_serialization = "onnx"
+    if args.no_corrections and not args.performance_package:
+        parser.error("--no-corrections requires --performance-package")
     if args.render_mp3 and not args.performance:
         parser.error("--render-mp3 requires --performance")
     if args.performance and not args.stems_dir:
@@ -395,6 +403,7 @@ def main() -> None:
                 performance=args.performance,
                 render_mp3=args.render_mp3,
                 performance_package=args.performance_package,
+                corrections=not args.no_corrections,
             )
         else:
             predict_and_save(

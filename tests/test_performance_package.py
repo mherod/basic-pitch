@@ -1,19 +1,24 @@
 """Exercise the CLI and Python snapshot using real MIDI files and stubbed audio tools."""
 
+from copy import copy
 import csv
 import json
 from pathlib import Path
+import shutil
+from typing import Any, Dict, List, Tuple
 from unittest.mock import Mock
 from zipfile import ZipFile
 
 import numpy as np
 import pretty_midi
 import pytest
+import soundfile as sf
 
 from basic_pitch.inference import Model
-from basic_pitch.performance_package import _publish, check_destinations
+from basic_pitch.performance_package import _publish, check_destinations, save_package
+from basic_pitch.performance_render import render_performance
 from basic_pitch.predict import main
-from basic_pitch.stems import predict_multitrack
+from basic_pitch.stems import StemTranscriptionResult, merge_stem_instruments, predict_multitrack, riff_report
 
 
 def _part(name: str, key: int) -> pretty_midi.Instrument:
@@ -99,6 +104,7 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
     pipeline.compare.assert_called_once()
     report = json.loads((target / "review.json").read_text())
     assert report["evaluation"] == pipeline.evaluate.return_value
+    assert report["corrections"] == {"enabled": True, "attempts": []}
     assert 'src="source.mp3"' in (target / "index.html").read_text()
     assert report["notes"] == 3 and report["bpm"] == 120
     assert report["tracks"]["Vocals"]["changed"] and not report["tracks"]["Bass"]["changed"]
@@ -137,6 +143,145 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
     assert exc.value.code == 2 and pipeline.compare.call_count == 2
     assert (target / "comparison.mp3").read_bytes() == b"pairs"
     assert not list(tmp_path.glob(".basic-pitch-*"))
+
+
+def _verse(delay: float = 0.0) -> pretty_midi.Instrument:
+    """Sing one phrase three times, so the riff report has a repeat to locate."""
+    part = pretty_midi.Instrument(53, name="Vocals")
+    for i, key in enumerate((60, 64, 67, 62, 65, 69, 64, 67) * 3):
+        part.notes.append(pretty_midi.Note(90, key, 0.5 * i + delay, 0.5 * i + delay + 0.3))
+    return part
+
+
+@pytest.mark.parametrize(
+    "flags, accepted, allow_pitch",
+    [([], True, True), (["--tune-strength", "0"], True, False), ([], False, True), (["--no-corrections"], None, None)],
+)
+def test_every_export_follows_the_kept_corrections(
+    tmp_path: Path, pipeline: Mock, monkeypatch: pytest.MonkeyPatch, flags: List[str], accepted: Any, allow_pitch: Any
+) -> None:
+    late, fixed = _verse(0.06), _verse()
+    attempt = dict(part="Vocals", kind="timing", start=0.0, duration=12.0, amount=-60, accepted=accepted, reason="Test")
+    first = pretty_midi.PrettyMIDI()
+    first.instruments.append(_verse())
+    pipeline.infer.return_value = ({}, first, [])
+    pipeline.arrange.return_value["vocals"] = late
+    evidence = {"Vocals": (Mock(), Mock(), Mock())}
+
+    def render(versions: Any, rate: int) -> None:
+        for _, _, mp3 in versions:
+            mp3.write_bytes(b"arranged")
+
+    def evaluate(source: Path, before: Path, after: Path) -> Dict[str, Any]:
+        timing = 0.9 if after.read_bytes() == b"corrected" else 0.3
+        return {"before": {"timing": 0.9}, "after": {"timing": timing}, "issues": [], "parts": {}}
+
+    def correct(
+        source: Path, before: Any, after: Any, found: Any, stage: Path, rate: int, wav: bool, **options: bool
+    ) -> Tuple[pretty_midi.PrettyMIDI, List[Dict[str, Any]]]:
+        assert found is evidence and options == {"allow_pitch": allow_pitch}
+        if not accepted:
+            return after, [attempt]
+        (stage / "performance.mp3").write_bytes(b"corrected")
+        final = copy(after)
+        final.instruments = [fixed if part is late else part for part in after.instruments]
+        return final, [attempt]
+
+    tools = "basic_pitch.performance_package."
+    parts, corrections = Mock(return_value=evidence), Mock(side_effect=correct)
+    monkeypatch.setattr(tools + "render_performances", render)
+    monkeypatch.setattr(tools + "render_comparison", lambda a, b, out, *cues: out.write_bytes(b"pairs"))
+    monkeypatch.setattr(tools + "evaluate_audio", evaluate)
+    monkeypatch.setattr(tools + "evaluate_parts", parts)
+    monkeypatch.setattr(tools + "correct_performance", corrections)
+    monkeypatch.setattr("basic_pitch.performance_render.check_renderer", Mock())
+    monkeypatch.setattr("basic_pitch.predict.Model", Mock(return_value=Mock(spec=Model)))
+    monkeypatch.setattr("basic_pitch.stems.librosa.load", Mock(return_value=(np.zeros(22050), 22050)))
+    monkeypatch.setattr("basic_pitch.stems.estimate_tonality", Mock(return_value=None))
+    source = tmp_path / "song.mp3"
+    source.write_bytes(b"local recording")
+    command = ["basic-pitch", "--performance-package", "--midi-tempo", "120", *flags, str(tmp_path), str(source)]
+    monkeypatch.setattr("sys.argv", command)
+    main()
+
+    enabled = accepted is not None
+    played = fixed if accepted else late
+    starts = [note.start for note in played.notes]
+    target = tmp_path / "song_basic_pitch"
+    assert corrections.call_count == enabled
+    assert parts.call_count == (2 if accepted else 1)
+    assert next(p for p in parts.call_args.args[3].instruments if p.name == "Vocals") is played
+    report = json.loads((target / "review.json").read_text())
+    assert report["corrections"] == {"enabled": enabled, "attempts": [attempt] if enabled else []}
+    assert report["evaluation"]["after"]["timing"] == (0.9 if accepted else 0.3)
+    # The first pass was on time, so only the uncorrected arrangement differs from it.
+    assert report["tracks"]["Vocals"]["changed"] == (not accepted)
+    for name in ("performance.mid", "parts/vocals.mid"):
+        midi = pretty_midi.PrettyMIDI(str(target / name))
+        vocals = next(part for part in midi.instruments if part.name == "Vocals")
+        assert [note.start for note in vocals.notes] == pytest.approx(starts, abs=0.001)
+    assert pretty_midi.PrettyMIDI(str(target / "parts" / "bass.mid")).instruments[0].notes[0].pitch == 40
+    with (target / "performance.csv").open() as file:
+        rows = [row for row in csv.reader(file) if row[2].isdigit() and int(row[2]) >= 60]
+    assert [float(row[0]) for row in rows] == pytest.approx(starts, abs=0.001)
+    riffs = json.loads((target / "riffs.json").read_text())["riffs"]
+    assert riffs and all(min(abs(start - s) for s in starts) < 0.001 for riff in riffs for start in riff["starts"])
+    with ZipFile(target / "package.zip") as archive:
+        assert archive.read("performance.mp3") == (b"corrected" if accepted else b"arranged")
+
+
+@pytest.mark.skipif(not shutil.which("fluidsynth") or not shutil.which("ffmpeg"), reason="Needs the GM renderer")
+@pytest.mark.parametrize("delay, key, allow_pitch, kept", [(0.07, 69, True, 1), (0, 70, True, 1), (0, 70, False, 0)])
+def test_real_renders_correct_a_known_error(
+    tmp_path: Path, delay: float, key: int, allow_pitch: bool, kept: int
+) -> None:
+    def song(late: float, pitch: int) -> Dict[str, StemTranscriptionResult]:
+        vocals = pretty_midi.Instrument(53, name="Vocals")
+        for at in (0.2, 0.85, 1.31, 2.02, 2.64):
+            vocals.notes.append(pretty_midi.Note(100, pitch, at + late, at + late + 0.22))
+        parts = {"vocals": vocals, "bass": _part("Bass", 40)}
+        return {name: StemTranscriptionResult(name, part, []) for name, part in parts.items()}
+
+    original, wrong = song(0, 69), song(delay, key)
+    before, after = [merge_stem_instruments(list(parts.values()), 120, resolution=960) for parts in (original, wrong)]
+    solo = pretty_midi.PrettyMIDI(resolution=960)
+    solo.instruments.append(original["vocals"].instrument)
+    render_performance(before, 22050, mp3=tmp_path / "song.mp3")
+    render_performance(solo, 22050, wav=tmp_path / "vocals.wav")
+    stem, rate = sf.read(str(tmp_path / "vocals.wav"), dtype="float32")
+    save_package(
+        tmp_path / "song.mp3",
+        tmp_path,
+        before,
+        after,
+        wrong,
+        riff_report(wrong, after),
+        22050,
+        True,
+        False,
+        references={"Vocals": (stem.mean(axis=1), rate)},
+        allow_pitch=allow_pitch,
+    )
+    target = tmp_path / "song_basic_pitch"
+    review = json.loads((target / "review.json").read_text())
+    assert sum(attempt["accepted"] for attempt in review["corrections"]["attempts"]) == kept, review["corrections"]
+    expected = original if kept else wrong
+    for name in ("performance.mid", "parts/vocals.mid"):
+        vocals = pretty_midi.PrettyMIDI(str(target / name)).instruments[0]
+        assert [note.pitch for note in vocals.notes] == [note.pitch for note in expected["vocals"].instrument.notes]
+        assert vocals.notes[0].start == pytest.approx(0.2, abs=0.011)
+    # Correcting the only difference makes both exported renders identical, including the measurements.
+    same = (target / "performance.mp3").read_bytes() == (target / "before.mp3").read_bytes()
+    measured = review["evaluation"]["parts"]["Vocals"]
+    assert same == (measured["before"] == measured["after"]) == bool(kept)
+    assert (target / "performance.wav").exists() and "Correction pass" in (target / "index.html").read_text()
+
+
+def test_correction_switch_needs_a_package(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr("sys.argv", ["basic-pitch", "--performance", "--no-corrections", "out", "song.mp3"])
+    with pytest.raises(SystemExit):
+        main()
+    assert "--no-corrections requires --performance-package" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("extracted", ["resonance", "ringing"])
