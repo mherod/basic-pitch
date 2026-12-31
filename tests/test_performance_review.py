@@ -56,6 +56,20 @@ def test_count_equal_but_moved_controls_without_highlighting_unchanged_drums() -
     assert review["starts"][0] <= 8 <= review["starts"][0] + review["duration"]
 
 
+def test_cue_a_changed_release_where_it_is_audible() -> None:
+    pad = pretty_midi.Instrument(50, name="Pad")
+    pad.notes = [pretty_midi.Note(90, 60, 0, 10)]
+    held = deepcopy(pad)
+    held.notes[0].end = 20
+    for before, after in ((pad, held), (held, pad)):
+        review = review_performance(_midi(before), _midi(after))
+        assert review["tracks"]["Pad"]["changed"]
+        # Both versions sound identical until one stops at 10 s.
+        assert review["starts"][0] < 10 < review["starts"][0] + review["duration"]
+        assert all(start + review["duration"] > 10 for start in review["starts"])
+        assert all(cue["tracks"] == ["Pad"] for cue in review["cues"])
+
+
 def test_empty_unchanged_short_duplicate_and_removed_instruments() -> None:
     empty = _midi()
     assert review_performance(empty, empty)["starts"] == [0]

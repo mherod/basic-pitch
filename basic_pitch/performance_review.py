@@ -32,7 +32,9 @@ def _profile(
         overlaps += int(note.start < previous)
         ends[note.pitch] = max(previous, note.end)
         short += int(not part.is_drum and note.pitch >= 80 and note.end - note.start < 0.18)
-        events[note.start, "note", note.end, note.pitch, note.velocity, part.program, part.is_drum] += 1
+        # Record the release on its own. A longer or shorter note sounds the same at its onset.
+        events[note.start, "note", note.pitch, note.velocity, part.program, part.is_drum] += 1
+        events[note.end, "release", note.pitch, part.program, part.is_drum] += 1
     for cc in part.control_changes:
         events[cc.time, "cc", cc.number, cc.value] += 1
     for bend in part.pitch_bends:
@@ -60,6 +62,7 @@ def review_performance(before: pretty_midi.PrettyMIDI, after: pretty_midi.Pretty
     tracks = {}
     # A controller can change every 5 ms. Limit its influence so a few
     # hundred changes in one held chord don't hide a short new solo part.
+    weights = {"note": 1.0, "release": 0.5}
     scores = np.zeros((len(names), frames - width + 1))
     window = 0.25 + 0.75 * np.hanning(width + 2)[1:-1]
     for k, name in enumerate(names):
@@ -75,9 +78,10 @@ def review_performance(before: pretty_midi.PrettyMIDI, after: pretty_midi.Pretty
                     audible[int(note.start * 10) : int(np.ceil(note.end * 10))] = True
         motion = np.zeros(frames)
         for event, count in ((a - b) + (b - a)).items():
-            frame = int(event[0] * 10)
+            # Place a release in the last frame where the note still sounds.
+            frame = int(np.ceil(event[0] * 10)) - 1 if event[1] == "release" else int(event[0] * 10)
             if 0 <= frame < frames and audible[frame]:
-                motion[frame] += count * (1.0 if event[1] == "note" else 0.06)
+                motion[frame] += count * weights.get(event[1], 0.06)
         scores[k] = np.convolve(np.minimum(motion, 2), window, mode="valid")
         scores[k] /= max(1.0, scores[k].max())
 
