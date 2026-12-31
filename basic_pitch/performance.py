@@ -9,12 +9,14 @@ import pretty_midi
 
 from basic_pitch.constants import CONTOURS_BINS_PER_SEMITONE
 from basic_pitch.note_creation import NoteEvent
+from basic_pitch.performance_bass_octaves import stabilize_bass
 from basic_pitch.performance_brass import perform_brass
 from basic_pitch.performance_chords import perform_chords, separate_ringing
 from basic_pitch.performance_drums import perform_drums, trim_drum_tails
 from basic_pitch.performance_horn import perform_horn
 from basic_pitch.performance_overtones import perform_overtones
 from basic_pitch.performance_pitch import perform_bass, perform_lead
+from basic_pitch.performance_reed import remove_reed_bleed, separate_reed
 from basic_pitch.performance_resonance import separate_resonance
 from basic_pitch.performance_siren import perform_siren
 from basic_pitch.performance_texture import perform_texture
@@ -106,6 +108,8 @@ def arrange(
 
     if "bass" in available and tracks["bass"].notes:
         bass = perform_bass(tracks["bass"], audio["bass"], sample_rate)
+        if bass is tracks["bass"]:
+            bass = stabilize_bass(bass, audio["bass"], sample_rate)
         if bass is not tracks["bass"] and bass.notes:
             changes["bass"] = bass
 
@@ -169,6 +173,14 @@ def arrange(
         # the volume of the remaining backing part.
         if other is tracks["other"] and effects is None:
             other = perform_texture(other, audio["other"], sample_rate, bpm)
+            other, reed = separate_reed(other, audio["other"], sample_rate, bpm)
+            if reed is not None:
+                add("reed", reed)
+                if "guitar" in available:
+                    guitar = changes.get("guitar", tracks["guitar"])
+                    cleaned = remove_reed_bleed(guitar, reed, audio["guitar"], audio["other"], sample_rate)
+                    if cleaned is not guitar:
+                        changes["guitar"] = cleaned
         if other is not tracks["other"]:
             changes["other"] = other
         if effects and effects.notes:
