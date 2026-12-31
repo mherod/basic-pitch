@@ -314,7 +314,7 @@ def _compare_stem(
         if not tracks:
             continue
         if role == "drums":
-            for drums in tracks[:1]:
+            for drums in [track for track in tracks if track.is_drum][:1]:
                 scores["hits"] = {**compare_hits(recorded, wide, drums), **check_hits(recorded, drums)}
             continue
         if contours:
