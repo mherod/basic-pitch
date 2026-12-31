@@ -68,6 +68,8 @@ every preset and compares an exported WAV with the sources. Without a browser, t
   but not for a piano answer or a second bass articulation.
 - **Falling dub sounds under a long bass note.** A falling shot is found. A deep glide beneath it is
   only followed when the bass stem holds it as a slide.
+- **An effect in two stems.** A siren that crosses from the vocal stem to the other instruments plays
+  as one track and is compared with the second stem. The first stem then scores lower than it sounds.
 - **Stereo.** Stems are compared in mono, so the left and right strokes of a doubled guitar are not
   told apart. The mixer uses stereo stems when they are available.
 - **Hats that a snare covers.** A louder snare hides the evidence, so their timing is not corrected.
