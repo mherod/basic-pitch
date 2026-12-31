@@ -13,6 +13,7 @@ from scipy.io import wavfile
 
 from basic_pitch import predict
 from basic_pitch.effect_detection import detect_isolated_effects, matches_effect
+from basic_pitch.effect_midi import render_effects
 from basic_pitch.inference import Model
 from basic_pitch.note_creation import NoteEvent, note_events_to_midi
 from basic_pitch.sound_events import MODEL_N_CLASSES, SoundEventModel
@@ -71,6 +72,28 @@ def test_telephone_needs_evidence_of_ringing() -> None:
     assert not detect_isolated_effects({"other": _calls()}, SR, ["telephone"], model)
     scores[1, 385] = 0.92
     assert len(detect_isolated_effects({"other": _calls()}, SR, ["telephone"], model)) == 2
+
+
+@pytest.mark.parametrize("lo,hi", [(800, 800), (650, 890)])
+def test_telephone_clip_keeps_a_quiet_fundamental_without_the_bass(lo: int, hi: int) -> None:
+    model = _tagger()
+    model.predict.return_value[1, 383:386] = 0.99
+    t = np.arange(SR) / SR
+    phase = 2 * np.pi * np.cumsum(np.where(np.sin(2 * np.pi * 11 * t) > 0, lo, hi)) / SR
+    x = np.zeros(SR * 5, dtype=np.float32)
+    x[SR // 2 : SR // 2 + SR] = 0.24 * np.sin(phase) + 0.52 * np.sin(2 * phase)
+    x += 0.2 * np.sin(2 * np.pi * 70 * np.arange(len(x)) / SR)
+    (clip,) = detect_isolated_effects({"other": x}, SR, ["telephone"], model)
+    assert [clip.start, clip.end] == pytest.approx([0.5, 1.5], abs=0.05)
+    power = np.abs(np.fft.rfft(clip.audio)) ** 2
+    hz = np.fft.rfftfreq(len(clip.audio), 1 / SR)
+    fundamental, harmonic = (power[(hz > a) & (hz < b)].sum() for a, b in [(600, 950), (1250, 1850)])
+    assert fundamental / harmonic == pytest.approx((0.24 / 0.52) ** 2, rel=0.35)
+    assert power[hz < 100].sum() < 0.001 * harmonic
+    part = render_effects("telephone", [clip])
+    pitches = [part.notes[0].pitch + b.pitch * 12 / 8192 for b in part.pitch_bends[:-1]]
+    expected = [69 + 12 * np.log2(f / 440) for f in (lo, hi)]
+    assert np.percentile(pitches, [15, 85]) == pytest.approx(expected, abs=0.5)
 
 
 def test_weak_detection_does_not_seed_more_effects() -> None:

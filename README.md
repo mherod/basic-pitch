@@ -146,6 +146,7 @@ gets one cue. Only notes inside the detected event with matching pitch evidence 
 source stem are removed. Separation can still leave traces on other tracks.
 
 The main MIDI uses dedicated tracks with pitch bends and expression derived from the recording.
+Note velocity keeps quieter occurrences quieter than the loudest one on the same track.
 Keep the pitch-bend sensitivity messages when importing these parts. The sound events CSV
 counts each occurrence once even when a whinny has a lower partial on a second MIDI note.
 Scores describe classifier evidence or waveform similarity to a detected example.

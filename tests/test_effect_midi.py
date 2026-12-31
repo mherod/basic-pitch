@@ -55,6 +55,29 @@ def test_whinny_tracks_rise_and_lower_harmonic_when_present(tmp_path: Path) -> N
     assert parsed.control_changes[-1].value == 127
 
 
+@pytest.mark.parametrize("label", ["telephone", "whinny"])
+def test_quiet_copy_stays_quieter_than_the_loud_one(label: str) -> None:
+    seconds = np.arange(SR) / SR
+    phase = 2 * np.pi * (800 * seconds + 160 * seconds**2)
+    call = 0.44 * np.sin(phase) + 0.17 * np.sin(phase / 2)
+    alone = render_effects(label, [_clip(label, call)])
+    part = render_effects(label, [_clip(label, call), _clip(label, call / 4, 2.2)])
+    loud = [n for n in part.notes if n.start < 2]
+    quiet = [n for n in part.notes if n.start > 2]
+    assert [n.velocity for n in loud] == [n.velocity for n in alone.notes]
+    assert [n.pitch for n in quiet] == [n.pitch for n in loud]
+    # Velocity follows the same square-root curve as expression.
+    assert [n.velocity for n in quiet] == pytest.approx([n.velocity / 2 for n in loud], abs=1)
+
+
+def test_untraced_clips_follow_loudness_and_never_become_note_offs() -> None:
+    noise = np.random.default_rng(3).normal(size=SR) * 0.1
+    clips = [_clip("telephone", a, s) for a, s in [(noise, 0.2), (noise / 4, 1.4), (np.zeros(SR), 2.6)]]
+    clips.append(_clip("telephone", np.full(SR, np.nan), 3.8))
+    velocities = [n.velocity for n in render_effects("telephone", clips).notes]
+    assert velocities == [90, 45, 1, 1]
+
+
 def test_fallback_and_touching_clips_have_no_stale_expression() -> None:
     weak = _clip("telephone", np.zeros(SR), 1.2)
     part = render_effects("telephone", [weak])

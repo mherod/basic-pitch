@@ -92,6 +92,14 @@ def _trace(clip: EffectClip) -> Optional[_Trace]:
     return times, pitch, expression, lower
 
 
+def _loudness(clip: EffectClip) -> float:
+    """Level near the peak of the sounding part. Unusable audio counts as silent."""
+    if not clip.audio.size or not np.isfinite(clip.audio).all():
+        return 0.0
+    level = np.abs(clip.audio)
+    return float(np.percentile(level[level >= 0.05 * level.max()], 95))
+
+
 def render_effects(label: str, clips: Sequence[EffectClip]) -> pretty_midi.Instrument:
     """Keep the recording's timing and pitch movement without allowing overlapping wheel automation."""
     if label not in ("telephone", "whinny"):
@@ -117,21 +125,27 @@ def render_effects(label: str, clips: Sequence[EffectClip]) -> pretty_midi.Instr
             (100, 127, 0.02),
         ]:
             part.control_changes.append(pretty_midi.ControlChange(number, value, time))
+    # Expression is relative to each clip. Velocity carries the difference between
+    # clips on the same square-root curve, with the loudest at full strength.
+    levels = [_loudness(clip) for clip, _ in events]
+    loudest = max(levels, default=0.0) or 1.0
     for i, (clip, trace) in enumerate(events):
         start, end = clip.start, clip.end
+        gain = float(np.sqrt(levels[i] / loudest))
         if trace is None:
             if measured:
                 part.pitch_bends.append(pretty_midi.PitchBend(0, start))
                 part.control_changes.append(pretty_midi.ControlChange(11, 127, start))
-            part.notes.append(pretty_midi.Note(90, 60, start, end))
+            part.notes.append(pretty_midi.Note(max(1, round(90 * gain)), 60, start, end))
             continue
         times, pitch, expression, lower = trace
         key = int(round(np.median(pitch)))
-        part.notes.append(pretty_midi.Note(100, key, start, end))
+        part.notes.append(pretty_midi.Note(max(1, round(100 * gain)), key, start, end))
         if lower is not None:
             interval, a, b = lower
             if start + a < end:
-                part.notes.append(pretty_midi.Note(78, key - interval, start + a, min(end, start + b)))
+                velocity = max(1, round(78 * gain))
+                part.notes.append(pretty_midi.Note(velocity, key - interval, start + a, min(end, start + b)))
         for time, value, volume in zip(times, pitch, expression):
             if start + time >= end:
                 break

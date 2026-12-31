@@ -61,6 +61,12 @@ def _repeat_starts(wave: np.ndarray, rate: int, reference: EffectClip) -> List[T
     return [(float(i / rate), min(1.0, float(corr[i]))) for i in peaks]
 
 
+def _low_cut(audio: np.ndarray, rate: int, hz: float) -> np.ndarray:
+    sos = signal.butter(4, np.clip(hz, 200, 1600), "highpass", fs=rate, output="sos")
+    filtered: np.ndarray = signal.sosfiltfilt(sos, audio).astype(np.float32)
+    return filtered
+
+
 def _on_stem(name: str, audio: np.ndarray, rate: int, label: str, scores: np.ndarray) -> List[EffectClip]:
     column = scores[:, ISOLATED_CLASSES[label]]
     if label == "telephone":
@@ -76,8 +82,13 @@ def _on_stem(name: str, audio: np.ndarray, rate: int, label: str, scores: np.nda
         return []
     hz, psd = signal.welch(window, rate, nperseg=min(len(window), 2048))
     dominant = hz[np.argmax(psd)]
-    cut = np.clip(dominant * (0.6 if label == "telephone" else 0.25), 200, 1600)
-    wave = signal.sosfiltfilt(signal.butter(4, cut, "highpass", fs=rate, output="sos"), audio).astype(np.float32)
+    wave = kept = _low_cut(audio, rate, dominant * (0.6 if label == "telephone" else 0.25))
+    if label == "telephone":
+        # The second harmonic of a ring can dominate. Locate bursts above it, but
+        # keep a supported fundamental in the clip for pitch tracking and export.
+        half = np.abs(hz - dominant / 2) <= 0.03 * dominant
+        if np.any(half) and psd[half].max() > 0.06 * psd.max():
+            kept = _low_cut(audio, rate, dominant * 0.3)
     levels = _envelope(wave, rate)
     hop = round(rate * 0.01)
     found: List[EffectClip] = []
@@ -92,7 +103,7 @@ def _on_stem(name: str, audio: np.ndarray, rate: int, label: str, scores: np.nda
             return
         if any(c.start < end / rate and c.end > start / rate for c in found):
             return
-        found.append(EffectClip(label, start / rate, end / rate, wave[start:end].copy(), rate, confidence, name))
+        found.append(EffectClip(label, start / rate, end / rate, kept[start:end].copy(), rate, confidence, name))
 
     for i in sorted(seeds, key=lambda j: -column[j]):
         add(i * FRAME_HOP_S + FRAME_WINDOW_S / 2, float(column[i]))
