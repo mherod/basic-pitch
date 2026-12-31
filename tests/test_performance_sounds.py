@@ -156,6 +156,42 @@ def test_a_kit_is_judged_by_its_hits_and_the_mix_at_the_recorded_level() -> None
     assert best["attacks"]["timing"] > 0.9
 
 
+@pytest.mark.parametrize("late", [0.007, -0.006, 0.0])
+def test_sampled_hits_start_with_the_recorded_ones(late: float) -> None:
+    recorded = beat()
+    for note in recorded.notes:  # At this tempo the hits do not all fall on the same part of a 10 ms step.
+        note.start, note.end = 0.9873 * note.start, 0.9873 * note.end
+    kit = deepcopy(recorded)
+    for note in kit.notes:
+        note.start += late
+        note.end += late
+    bass = line("Bass", [(40, 0.2 + i, 0.9 + i) for i in range(11)], 85)
+    item = StemReference("drums", _solo(recorded), RATE, ("Drums",), ("Drums",))
+    check, midi = Check(_solo(recorded, bass)), song(kit, bass)
+    result, report = sounds._settle_samples(midi, item, Path("none.sf2"), check)  # type: ignore[arg-type]
+    assert [trial["accepted"] for trial in report] == ([True] if late else [])
+    if late:
+        assert report[0]["mix"]["after"]["timing"] > report[0]["mix"]["before"]["timing"]
+    starts = [[n.start for n in track.notes] for track in (result.instruments[0], recorded)]
+    assert starts[0] == pytest.approx(starts[1], abs=0.0025)
+    # The portable MIDI and the other parts stay as they are.
+    assert midi.instruments[0] is kit and result.instruments[1] is bass
+
+
+@pytest.mark.parametrize("doubled", [True, False])
+def test_a_ring_that_the_samples_hold_is_not_played_twice(doubled: bool) -> None:
+    drums = beat()
+    kicks = [note.start for note in drums.notes if note.pitch == 36]
+    ring = line("Kick tails", [(47, t + 0.02, t + 0.22) for t in kicks], 54)
+    item = StemReference(
+        "drums", _solo(drums) if doubled else _solo(drums, ring), RATE, ("Drums",), ("Drums", "Kick tails")
+    )
+    check = Check(item.samples)
+    result, report = sounds._settle_samples(song(drums, ring), item, Path("none.sf2"), check)  # type: ignore[arg-type]
+    assert report[0]["accepted"] == doubled
+    assert [track.name for track in result.instruments] == (["Drums"] if doubled else ["Drums", "Kick tails"])
+
+
 def test_sounds_that_already_match_are_kept() -> None:
     references, midi, mix = _recording(53, 0)
     chosen, report, _ = sounds.choose_sounds(midi, references, Check(mix))  # type: ignore[arg-type]

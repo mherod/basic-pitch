@@ -21,6 +21,7 @@ from scipy import signal
 from basic_pitch import performance_evaluation as ev
 from basic_pitch import performance_stems as stems
 from basic_pitch.performance_hits import RATE, audition_kits, compare_hits, hit_match, shape_velocities
+from basic_pitch.performance_picks import shift_notes, sound_delay
 from basic_pitch.performance_render import play_tracks
 from basic_pitch.performance_voice import (
     VOICES,
@@ -457,14 +458,60 @@ def save_auditions(
         return list(pool.map(save, jobs))
 
 
+def _settle_samples(midi: Midi, item: stems.StemReference, font: Path, check: MixCheck) -> Tuple[Midi, List[Any]]:
+    """Fit sampled drum hits to their stem. Keep a change that is closer alone and no worse in the mix.
+
+    A sampled kick holds its own ring, so a track that adds the ring can play it twice. A sample
+    also has its attack a few milliseconds sooner or later than the kit it replaces.
+    """
+    ref = ev._features(stems.resample(item.samples, item.rate, ev._RATE))
+    count = len(ref.active)
+
+    def hear(version: Midi, names: Sequence[str]) -> ev._Features:
+        tracks = [t for t in version.instruments if t.name in names and t.notes]
+        return ev._features(stems.resample(stems.play_stem(version, tracks, count, [font]), RATE, ev._RATE), count)
+
+    def scores(measured: Mapping[str, Any]) -> Dict[str, Any]:
+        return {key: measured[key] for key in ("timing", "pitch", "coverage")}
+
+    kit = next(t for t in midi.instruments if t.name in item.after and t.is_drum)
+    late = sound_delay(kit, hear(midi, [kit.name]).attacks) - sound_delay(kit, ref.attacks)
+    versions: List[Tuple[Dict[str, Any], str, List[Track]]] = []
+    if any(t.name == "Kick tails" and t.notes for t in midi.instruments):
+        versions.append(({"change": "Without the added kick ring"}, "Kick tails", []))
+    if 0.002 <= abs(late) <= 0.015:
+        change = {"change": "Start of each hit", "delay_ms": round(1000 * late, 1)}
+        versions.append((change, kit.name, [shift_notes(kit, late)]))
+    solo, mix = (scores(ev._measure(ref, hear(midi, item.after), 0, count)), scores(check.measure(midi, [font])))
+    report = []
+    for change, name, tracks in versions:
+        candidate = swap_tracks(midi, [name], tracks)
+        alone = scores(ev._measure(ref, hear(candidate, item.after), 0, count))
+        trial: Dict[str, Any] = {**change, "stem": {"before": solo, "after": alone}}
+        reason = None
+        if _average(list(alone.values())) <= _average(list(solo.values())):
+            reason = "No closer to its stem"
+        else:
+            whole = scores(check.measure(candidate, [font]))
+            trial["mix"] = {"before": mix, "after": whole}
+            reason = _harm(mix, whole)
+            if reason is None:
+                midi, solo, mix = candidate, alone, whole
+        report.append(
+            {**trial, "accepted": reason is None, "reason": reason or "Closer alone, and no worse in the mix"}
+        )
+    return midi, report
+
+
 def build_source_sounds(
-    midi: Midi, references: Sequence[stems.StemReference], font: Path
+    midi: Midi, references: Sequence[stems.StemReference], font: Path, check: Optional[MixCheck] = None
 ) -> Tuple[Optional[Midi], Dict[str, Any]]:
     """Write a local instrument file whose sounds follow this recording, and return MIDI that plays it.
 
     The voice is synthetic. Its vowels follow the singer's measured spectrum, and it holds no
     recorded audio. The drum kit samples single hits from the drum stem. Without the
-    instrument file, both parts still play on a General MIDI synth.
+    instrument file, both parts still play on a General MIDI synth. With a check of the full
+    mix, the sampled hits are also fitted to their stem. That changes only the returned MIDI.
     """
     by_stem = {item.stem: item for item in references}
     presets: List[Preset] = []
@@ -514,6 +561,8 @@ def build_source_sounds(
         track, levels = balance(track, result, by_stem[stem], _backing(references, stem), [font])
         report[stem].update(levels)
         result = swap_tracks(result, [track.name], [track])
+    if drummer and check is not None:
+        result, report["drums"]["fitted"] = _settle_samples(result, by_stem["drums"], font, check)
     return result, report
 
 

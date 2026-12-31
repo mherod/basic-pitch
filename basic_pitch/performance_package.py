@@ -187,7 +187,7 @@ def _save_source_sounds(
     folder = stage / "sounds"
     folder.mkdir(exist_ok=True)
     font = folder / "source-sounds.sf2"
-    midi, report = build_source_sounds(after, references, font)
+    midi, report = build_source_sounds(after, references, font, check)
     if midi is None:
         print("No voice or drum part could use sounds from this recording")
         return [], None
