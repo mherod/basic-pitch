@@ -17,7 +17,8 @@
 
 """Demucs stem separation and multi-track MIDI transcription pipeline."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import json
 import os
 import pathlib
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -34,6 +35,9 @@ from basic_pitch.commandline_printing import (
 )
 from basic_pitch.constants import AUDIO_SAMPLE_RATE, CONTOURS_BINS_PER_SEMITONE
 from basic_pitch.drums import DrumTranscriptionConfig, transcribe_drums_audio
+from basic_pitch.riff_review import RiffReview, review_repeats
+from basic_pitch.riffs import find_riffs
+from basic_pitch.tonality import Tonality, estimate_tonality
 from basic_pitch.inference import (
     DEFAULT_MINIMUM_MIDI_TEMPO,
     DEFAULT_SONIFICATION_SAMPLERATE,
@@ -179,6 +183,8 @@ class StemTranscriptionResult:
     instrument: pretty_midi.Instrument
     note_events: List[infer.NoteEvent]
     model_output: Optional[Dict[str, np.ndarray]] = None
+    riffs: Tuple[RiffReview, ...] = ()
+    tonality: Optional[Tonality] = None
 
 
 def resolve_demucs_device(requested_device: str = "auto") -> str:
@@ -359,6 +365,9 @@ def predict_multitrack(
     pitch_bend_range_semitones: int = 2,
     sound_labels: Sequence[str] = (),
     sound_event_model: Optional[SoundEventModel] = None,
+    auto_tune_strength: float = 0.0,
+    review_riffs: bool = False,
+    refine_riffs: bool = False,
 ) -> Tuple[Dict[str, StemTranscriptionResult], pretty_midi.PrettyMIDI]:
     """Separate an audio mix into stems and transcribe them into a multi-track MIDI.
 
@@ -378,15 +387,23 @@ def predict_multitrack(
         pitch_bend_range_semitones: Pitch wheel range in semitones for melodic stems.
         sound_labels: Particular sounds to find in the full mix, such as ``airhorn``. Each gets its own track.
         sound_event_model: Optional loaded model for ``sound_labels``. Loaded on demand when omitted.
+        auto_tune_strength: Optional pitch stabilisation for monophonic stems, from 0 (off) to 1.
+        review_riffs: Group similar passages and expose discrepancies on each melodic result.
+        refine_riffs: Correct short pitch errors only if repeats and local audio agree. Implies review.
 
     Returns:
         Tuple of ``(results_by_stem, merged_multitrack_midi)``. Detected sounds are included under their label.
     """
+    if not 0 <= auto_tune_strength <= 1:
+        raise ValueError("Tuning strength must be between 0 and 1")
     model = model_or_model_path if isinstance(model_or_model_path, Model) else Model(model_or_model_path)
 
     detect_tempo = midi_tempo is None and auto_tempo
-    if detect_tempo or sound_labels:
+    if detect_tempo or sound_labels or auto_tune_strength:
         mix_audio, _ = librosa.load(str(audio_path), sr=AUDIO_SAMPLE_RATE, mono=True)
+    tonality = estimate_tonality(mix_audio, AUDIO_SAMPLE_RATE) if auto_tune_strength else None
+    if tonality:
+        print(f"Estimated key: {tonality.key or 'uncertain'}, tuning: {tonality.tuning_cents:+.1f} cents")
 
     results: Dict[str, StemTranscriptionResult] = {}
     sound_events: List[SoundEvent] = []
@@ -488,6 +505,8 @@ def predict_multitrack(
             instrument_name=profile.instrument_name,
             monophonic=profile.monophonic,
             contour_bin_offset=profile.contour_bin_offset,
+            tonality=tonality,
+            auto_tune_strength=auto_tune_strength,
         )
         inst = (
             stem_midi.instruments[0]
@@ -507,6 +526,31 @@ def predict_multitrack(
         after = len(results[SOUND_STEM].instrument.notes)
         print(f"Removed {before - after} of {before} {SOUND_STEM} notes that were detected sounds")
 
+    for name, result in results.items():
+        if name not in stems_audio or result.instrument.is_drum:
+            continue
+        result.tonality = tonality
+        if not (review_riffs or refine_riffs):
+            continue
+        stem_profile = profiles.get(name)
+        mono = stem_profile is not None and stem_profile.monophonic
+        riffs = find_riffs(result.note_events, resolved_tempo)
+        audio = None
+        if refine_riffs and mono and any(len(r.starts) >= 3 for r in riffs):
+            audio = stems_audio[name]
+            if stems_sr != AUDIO_SAMPLE_RATE:
+                audio = librosa.resample(audio, orig_sr=stems_sr, target_sr=AUDIO_SAMPLE_RATE)
+        reviewed, result.riffs = review_repeats(result.note_events, riffs, result.instrument.name, mono, audio)
+        if any(v.applied for group in result.riffs for v in group.variations):
+            result.note_events = reviewed
+            result.instrument = infer.note_events_to_midi(
+                reviewed,
+                midi_tempo=resolved_tempo,
+                instrument_program=result.instrument.program,
+                instrument_name=result.instrument.name,
+                pitch_bend_range_semitones=pitch_bend_range_semitones,
+                reset_pitch_bends=bool(stem_profile and stem_profile.reset_pitch_bends),
+            ).instruments[0]
     merged_midi = merge_stem_instruments(list(results.values()), midi_tempo=resolved_tempo)
     return results, merged_midi
 
@@ -531,6 +575,9 @@ def predict_multitrack_and_save(
     pitch_bend_range_semitones: int = 2,
     overwrite: bool = False,
     sound_labels: Sequence[str] = (),
+    auto_tune_strength: float = 0.0,
+    review_riffs: bool = False,
+    refine_riffs: bool = False,
 ) -> None:
     """Run multi-track stem transcription for each input audio file and save outputs."""
     out_dir = pathlib.Path(output_directory)
@@ -540,6 +587,9 @@ def predict_multitrack_and_save(
     for audio_path in audio_path_list:
         print("")
         basename, _ = os.path.splitext(os.path.basename(str(audio_path)))
+        review_path = out_dir / f"{basename}_riffs.json"
+        if (review_riffs or refine_riffs) and review_path.exists() and not overwrite:
+            raise IOError(f"  🚨 {review_path} already exists and would be overwritten.")
         stem_results, merged_midi = predict_multitrack(
             pathlib.Path(audio_path),
             model_or_model_path=model,
@@ -554,6 +604,9 @@ def predict_multitrack_and_save(
             pitch_bend_range_semitones=pitch_bend_range_semitones,
             sound_labels=sound_labels,
             sound_event_model=sound_event_model,
+            auto_tune_strength=auto_tune_strength,
+            review_riffs=review_riffs,
+            refine_riffs=refine_riffs,
         )
 
         if save_midi:
@@ -564,6 +617,15 @@ def predict_multitrack_and_save(
             except Exception as e:
                 failed_to_save(OutputExtensions.MIDI.name, midi_path)
                 raise e
+
+        if review_riffs or refine_riffs:
+            groups = [asdict(group) for result in stem_results.values() for group in result.riffs]
+            tuning = next((r.tonality for r in stem_results.values() if r.tonality), None)
+            review = dict(riffs=groups, bpm=float(merged_midi.get_tempo_changes()[1][0]))
+            if tuning:
+                review.update(key=tuning.key, tuning_cents=tuning.tuning_cents)
+            review_path.write_text(json.dumps(review, indent=2) + "\n", encoding="utf-8")
+            print(f"Saved {len(groups)} repeated phrases to {review_path}")
 
         if save_stem_midis:
             _, tempi = merged_midi.get_tempo_changes()

@@ -155,6 +155,26 @@ def main() -> None:
         help="Use sub-bin parabolic interpolation, smoothing, and zero-reset for pitch bends.",
     )
     parser.add_argument(
+        "--review-riffs",
+        action="store_true",
+        help="Save matching phrases and possible pitch differences in a separate JSON report.",
+    )
+    parser.add_argument(
+        "--refine-riffs",
+        action="store_true",
+        help="Correct short pitch errors supported by other repeats and the local audio. Includes --review-riffs.",
+    )
+    parser.add_argument(
+        "--auto-tune",
+        action="store_true",
+        help="Gently stabilise monophonic stem pitch bends using the mix tuning and key.",
+    )
+    parser.add_argument(
+        "--tune-strength",
+        type=float,
+        help="Set auto-tune strength from 0 to 1 (default 0.45 with --auto-tune). Implies --auto-tune.",
+    )
+    parser.add_argument(
         "--pitch-bend-range",
         type=int,
         default=2,
@@ -228,8 +248,15 @@ def main() -> None:
         help="Skip the melodia trick.",
     )
     args = parser.parse_args()
+    if (args.review_riffs or args.refine_riffs) and not (args.separate_stems or args.stems_dir):
+        parser.error("Riff analysis requires --separate-stems or --stems-dir")
     if args.detect_sound and not (args.separate_stems or args.stems_dir):
         parser.error("--detect-sound requires --separate-stems or --stems-dir")
+    if (args.auto_tune or args.tune_strength is not None) and not (args.separate_stems or args.stems_dir):
+        parser.error("--auto-tune requires --separate-stems or --stems-dir")
+    if args.tune_strength is not None and not 0 <= args.tune_strength <= 1:
+        parser.error("--tune-strength must be between 0 and 1")
+    strength = args.tune_strength if args.tune_strength is not None else (0.45 if args.auto_tune else 0.0)
 
     print("")
     print("✨✨✨✨✨✨✨✨✨")
@@ -282,6 +309,9 @@ def main() -> None:
                 pitch_bend_range_semitones=args.pitch_bend_range,
                 overwrite=args.overwrite,
                 sound_labels=args.detect_sound,
+                auto_tune_strength=strength,
+                review_riffs=args.review_riffs,
+                refine_riffs=args.refine_riffs,
             )
         else:
             predict_and_save(

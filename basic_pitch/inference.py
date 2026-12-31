@@ -66,6 +66,7 @@ from basic_pitch.commandline_printing import (
     failed_to_save,
 )
 import basic_pitch.note_creation as infer
+from basic_pitch.tonality import Tonality
 
 
 class Model:
@@ -496,6 +497,8 @@ def predict_from_audio(
     instrument_name: str = "",
     monophonic: bool = False,
     contour_bin_offset: int = 0,
+    tonality: Optional[Tonality] = None,
+    auto_tune_strength: float = 0.0,
 ) -> Tuple[
     Dict[str, np.ndarray],
     pretty_midi.PrettyMIDI,
@@ -537,6 +540,10 @@ def predict_from_audio(
         )
         if monophonic and note_events:
             note_events = infer.refine_monophonic_line(note_events, audio_arr)
+            if tonality is not None and auto_tune_strength:
+                note_events = infer.steady_pitch_bends(
+                    note_events, tonality.tuning_cents, tonality.scale, auto_tune_strength
+                )
         if use_audio_velocity and note_events:
             note_events = infer.apply_audio_velocity(note_events, audio_arr, sample_rate=AUDIO_SAMPLE_RATE)
         if (use_audio_velocity or monophonic) and note_events:

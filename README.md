@@ -161,12 +161,46 @@ All upstream flags remain unchanged. This fork adds:
 | `--no-drums` | flag | `False` | Omit the GM Channel 10 drum track in multi-track mode. |
 | `--detect-sound` | `airhorn` (repeatable) | none | Give a particular sound its own track in multi-track mode. |
 | `--auto-tempo` | flag | `False`\* | Estimate BPM automatically via `librosa.beat.beat_track`. (\*Enabled automatically in multi-track mode unless `--midi-tempo` is explicitly set.) |
+| `--auto-tune` | flag | off | Estimate the mix tuning and key, then gently steady pitch bends on monophonic stems. Requires `--separate-stems` or `--stems-dir`. |
+| `--tune-strength` | 0–1 | 0.45 with auto-tune | Set the amount directly. Zero disables correction. |
+| `--review-riffs` | flag | off | Write a separate `<name>_riffs.json` file with repeat locations and pitch differences. |
+| `--refine-riffs` | flag | off | Also repair short pitch errors when other copies and the isolated recording agree. Includes `--review-riffs`. |
 | `--energy-tolerance` | int (frames) | `11` | Max consecutive below-threshold frames bridged within a note (lower values keep staccato notes crisp). |
 | `--rms-gate-db` | float (dB) | `None` | Suppress note/onset activations when frame RMS is below this dB relative to the 95th percentile (e.g. `-30`). |
 | `--audio-velocity` | flag | `False` | Modulate MIDI note velocities using local audio loudness. |
 | `--smooth-pitch-bends` | flag | `False` | Apply parabolic sub-bin contour interpolation, smoothing, and end-of-note zero pitch-bend reset. |
 | `--pitch-bend-range` | int (semitones) | `2` | MIDI pitch wheel range; emits RPN `0,0` Pitch Bend Sensitivity CCs when `!= 2`. |
 | `--overwrite` | flag | `False` | Overwrite existing output files instead of raising `IOError`. |
+
+### Steadier vocals and bass
+
+Run `basic-pitch --model-serialization onnx --separate-stems --auto-tune output song.mp3`.
+The decoder estimates the tuning reference from spectral peaks in the full recording. If it can distinguish
+a major or minor key, it leaves pitches outside that scale alone. When the key is ambiguous it uses the
+chromatic scale. The decoder reduces fast pitch movement inside sustained notes while preserving attacks,
+releases and wide slides. It never changes note numbers, rhythm or velocity. A single global key can miss
+modulations. Try a lower `--tune-strength` if the result loses too much vibrato.
+
+The same control is available as `predict_multitrack(..., auto_tune_strength=0.45)`.
+
+### Compare repeated phrases
+
+```sh
+basic-pitch --model-serialization onnx --stems-dir song_stems --auto-tune --review-riffs output song.mp3
+```
+
+Use `--separate-stems` instead of `--stems-dir song_stems` for a new recording. The detector compares
+groups of 8 or 16 beats on each melodic track. It allows small timing differences and rejects simple
+repeated chords. It assumes a steady tempo and does not match transposed phrases. The sidecar lists
+the start times and duration in seconds, similarity and possible variations for each group.
+
+Two copies allow comparison. For pitch checks on vocals and bass, at least two **other** copies must
+agree at the same point in the phrase. `--refine-riffs` checks short harmonic jumps against the isolated
+waveform. Changes of one or two semitones require three other copies and a stronger periodic signal
+at the proposed pitch. Notes longer than 200 ms are left alone. The report records both the original pitch and the suggested
+pitch, the number of supporting copies and whether the decoder applied the correction. Chord tracks
+stay unchanged. In Python use `predict_multitrack(..., review_riffs=True)` or `refine_riffs=True`,
+then inspect each result's `riffs` attribute.
 
 ### Fork Programmatic API
 

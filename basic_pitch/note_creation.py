@@ -288,6 +288,44 @@ def refine_monophonic_line(events: Sequence[NoteEvent], audio: np.ndarray) -> Li
     return result
 
 
+def steady_pitch_bends(
+    events: Sequence[NoteEvent],
+    tuning_cents: float,
+    scale: Sequence[int],
+    strength: float,
+) -> List[NoteEvent]:
+    """Damp small excursions around the recording's tuning without changing note numbers or rhythm."""
+    if not 0 <= strength <= 1:
+        raise ValueError("Tuning strength must be between 0 and 1")
+    if not strength:
+        return list(events)
+    target = tuning_cents / 100.0
+    tuned: List[NoteEvent] = []
+    for event in events:
+        start, end, pitch, amp, bends = event
+        if not bends or len(bends) < 6 or end - start < 0.075 or (scale and pitch % 12 not in scale):
+            tuned.append(event)
+            continue
+        # Contour values are in thirds of a semitone, independent of the instrument's wheel range.
+        curve = np.asarray(bends, dtype=np.float64) / CONTOURS_BINS_PER_SEMITONE
+        dt = (end - start) / (len(curve) - 1)
+        residual = curve - target
+        # Keep sustained detuning and broad slides. Let attacks and releases pass through.
+        low, high = np.percentile(residual, [10, 90])
+        if high - low > 0.75 or abs(np.median(residual)) > 0.4 or abs(curve[-1] - curve[0]) > 0.6:
+            tuned.append(event)
+            continue
+        distance = np.minimum(np.arange(len(curve)), np.arange(len(curve))[::-1]) * dt
+        weight = strength * np.minimum(distance / 0.025, 1.0)
+        # Suppress fast jitter more strongly than slower vibrato. Fade correction
+        # away as a bend approaches a deliberate semitone change.
+        weight *= np.clip((0.6 - np.abs(residual)) / 0.25, 0.0, 1.0)
+        smooth = scipy.ndimage.gaussian_filter1d(residual, sigma=0.012 / dt, mode="nearest")
+        adjusted = curve + weight * (0.5 * smooth - residual)
+        tuned.append((start, end, pitch, amp, (adjusted * CONTOURS_BINS_PER_SEMITONE).tolist()))
+    return tuned
+
+
 def model_output_to_notes(
     output: Dict[str, np.ndarray],
     onset_thresh: float,
