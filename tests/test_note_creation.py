@@ -15,7 +15,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pathlib
+from typing import Dict, List
+
+import mido
 import numpy as np
+import pretty_midi
+import pytest
 
 from basic_pitch.constants import AUDIO_SAMPLE_RATE, FFT_HOP, N_FREQ_BINS_CONTOURS, N_FREQ_BINS_NOTES
 from basic_pitch.note_creation import (
@@ -159,3 +165,73 @@ def test_smooth_pitch_bends_and_midi_rpn_reset() -> None:
     assert (101, 0) in cc_pairs
     assert (100, 0) in cc_pairs
     assert (6, 6) in cc_pairs
+
+
+def _heard(midi: pretty_midi.PrettyMIDI, path: pathlib.Path) -> List[List[float]]:
+    """Save the file and read it back as a synth does. List the pitches that each note holds, in semitones."""
+    midi.write(str(path))
+    selected, span, wheel = {100: 127, 101: 127}, 2, 0
+    playing: Dict[int, List[float]] = {}
+    heard: List[List[float]] = []
+    for message in mido.MidiFile(path).tracks[1]:
+        if message.time:
+            for key, pitches in playing.items():
+                pitch = round(key + wheel * span / 8192, 2)
+                if pitches[-1:] != [pitch]:
+                    pitches.append(pitch)
+        if message.type == "pitchwheel":
+            wheel = message.pitch
+        elif message.type == "control_change" and message.control in selected:
+            selected[message.control] = message.value
+        elif message.type == "control_change" and message.control == 6 and set(selected.values()) == {0}:
+            span = message.value
+        elif message.type == "note_on" and message.velocity:
+            playing[message.note] = []
+            heard.append(playing[message.note])
+        elif message.type in ("note_on", "note_off"):
+            playing.pop(message.note, None)
+    return heard
+
+
+@pytest.mark.parametrize("tempo", [40.0, 86.0, 240.0])
+@pytest.mark.parametrize("span", [1, 7, 14, 24])
+def test_the_saved_file_keeps_the_pitch_wheel_range(tmp_path: pathlib.Path, span: int, tempo: float) -> None:
+    # Bends are in thirds of a semitone. Slide up by half of the range, then almost all of it.
+    slide = [0.0, 1.5 * span, 2.7 * span]
+    events = [(0.5, 1.0, 40, 0.8, slide), (1.2, 1.5, 45, 0.8, None)]
+    midi = note_events_to_midi(events, midi_tempo=tempo, pitch_bend_range_semitones=span, reset_pitch_bends=True)
+    first, second = _heard(midi, tmp_path / "slide.mid")
+    assert first == pytest.approx([40, 40 + 0.5 * span], abs=0.02)
+    assert second == [45]
+    controls = [m for m in mido.MidiFile(tmp_path / "slide.mid").tracks[1] if m.type == "control_change"]
+    assert [(m.control, m.value) for m in controls] == [(101, 0), (100, 0), (6, span), (38, 0), (101, 127), (100, 127)]
+    assert all(m.time == 1 for m in controls[1:])
+
+
+@pytest.mark.parametrize("start", [0.0, 0.004])
+def test_a_bent_note_at_the_start_waits_for_the_pitch_wheel_range(tmp_path: pathlib.Path, start: float) -> None:
+    events = [(start, 0.6, 52, 0.8, [-36, -18, 0]), (0.7, 1.0, 40, 0.8, None)]
+    midi = note_events_to_midi(events, midi_tempo=86, pitch_bend_range_semitones=14, reset_pitch_bends=True)
+    slide, plain = _heard(midi, tmp_path / "start.mid")
+    assert slide == pytest.approx([40, 46], abs=0.02) and plain == [40]
+    assert midi.instruments[0].notes[0].start < 0.011 and midi.instruments[0].notes[0].end == 0.6
+
+
+def test_a_plain_note_at_the_start_is_not_moved() -> None:
+    events = [(0.0, 0.5, 52, 0.8, None), (0.6, 1.0, 40, 0.8, [0, 36])]
+    midi = note_events_to_midi(events, midi_tempo=86, pitch_bend_range_semitones=14)
+    assert midi.instruments[0].notes[0].start == 0
+
+
+@pytest.mark.parametrize("span", [2, 14])
+@pytest.mark.parametrize("bend", [-3, 3])
+def test_a_bend_does_not_leak_into_the_next_note(tmp_path: pathlib.Path, bend: int, span: int) -> None:
+    # Messages at one tick are sorted by value, so a sharp ending could replace the reset.
+    events = [(0.5, 1.0, 60, 0.8, [bend] * 3), (1.0, 1.4, 62, 0.8, None), (1.4, 2.0, 64, 0.8, [-bend] * 3)]
+    midi = note_events_to_midi(events, pitch_bend_range_semitones=span, reset_pitch_bends=True)
+    assert _heard(midi, tmp_path / "next.mid") == [[60 + bend / 3], [62], [64 - bend / 3]]
+
+
+def test_a_range_beyond_two_octaves_is_written_as_it_is_played(tmp_path: pathlib.Path) -> None:
+    midi = note_events_to_midi([(0.5, 1.0, 40, 0.8, [36] * 3)], pitch_bend_range_semitones=48)
+    assert _heard(midi, tmp_path / "wide.mid") == [[pytest.approx(52, abs=0.02)]]

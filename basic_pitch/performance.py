@@ -8,7 +8,7 @@ import numpy as np
 import pretty_midi
 
 from basic_pitch.constants import CONTOURS_BINS_PER_SEMITONE
-from basic_pitch.note_creation import NoteEvent
+from basic_pitch.note_creation import NoteEvent, set_bend_range
 from basic_pitch.performance_backing import refine_backing
 from basic_pitch.performance_bass_octaves import stabilize_bass
 from basic_pitch.performance_brass import perform_brass
@@ -43,11 +43,8 @@ _SOURCES = {
 
 
 def _wide_wheel(part: pretty_midi.Instrument, bpm: float) -> None:
-    """Set RPN 0,0 to an octave then deselect it. PrettyMIDI sorts simultaneous CCs by number."""
-    tick = 60 / (bpm * RESOLUTION)
-    for index, (cc, value) in enumerate(((101, 0), (100, 0), (6, 12), (38, 0), (101, 127), (100, 127))):
-        part.control_changes.append(pretty_midi.ControlChange(cc, value, index * tick))
-    part.control_changes.sort(key=lambda control: control.time)
+    """Let the pitch wheel reach an octave in each direction."""
+    set_bend_range(part, 12, 60 / (bpm * RESOLUTION))
 
 
 def performance_events(part: pretty_midi.Instrument) -> List[NoteEvent]:
