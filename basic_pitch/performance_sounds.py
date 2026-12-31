@@ -20,7 +20,7 @@ from scipy import signal
 
 from basic_pitch import performance_evaluation as ev
 from basic_pitch import performance_stems as stems
-from basic_pitch.performance_hits import RATE, audition_kits, compare_hits, shape_velocities
+from basic_pitch.performance_hits import RATE, audition_kits, compare_hits, hit_match, shape_velocities
 from basic_pitch.performance_render import play_tracks
 from basic_pitch.performance_voice import (
     VOICES,
@@ -263,12 +263,28 @@ def _settle(
         candidate, reason = finish(trial, candidate)
         if reason is None:
             option = swap_tracks(midi, [name], [candidate])
-            measured = check.measure(option)
+            measured = trial.get("mix") or check.measure(option)
             reason = _harm(current, measured)
             if reason is None:
                 midi, current, settled = option, measured, True
         trial.update(chosen=reason is None, reason=reason or f"Closest to the recorded {target}")
     return midi, current
+
+
+def _hear_kit(
+    wide: np.ndarray, ref: ev._Features, wave: np.ndarray, part: Track
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Compare a kit's hits with the recorded ones, and its attacks on their own.
+
+    The attack measurements do not depend on the level of the part.
+    """
+    count = len(ref.active)
+    timing = ev._measure(ref, ev._features(stems.resample(wave, RATE, ev._RATE), count), 0, count)["timing"]
+    onsets = np.array([round(note.start * RATE) for note in part.notes])
+    blocks = [np.concatenate([x[a : a + RATE // 33] for a in onsets]) for x in (wide, wave)]
+    above = [stems.loudness(block, RATE) - stems.loudness(x, RATE) for block, x in zip(blocks, (wide, wave))]
+    attacks = {"timing": timing, "above_part_db": round(above[1], 2), "recorded_above_part_db": round(above[0], 2)}
+    return compare_hits(wide, wave, part), attacks
 
 
 def _bowed_audio(item: stems.StemReference) -> np.ndarray:
@@ -381,18 +397,36 @@ def choose_sounds(
 
     if drummer and striking:
         wide, before = recorded("drums", RATE), drummer
-        first = compare_hits(wide, strike(before), before)
+        ref = ev._features(recorded("drums", ev._RATE))
+        first, alone = _hear_kit(wide, ref, strike(before), before)
 
-        def hit(trial: Dict[str, Any], candidate: Track) -> Tuple[Track, Optional[str]]:
+        def weigh(option: _Option) -> _Option:
+            """Judge a kit at the level of the recorded one. A louder kit can pass for better timing."""
+            trial, candidate = option
             candidate = shape_velocities(candidate, wide, strike(candidate))
             candidate, found = balance(candidate, midi, by_stem["drums"], _backing(references, "drums"))
-            trial.update(found, shaped=compare_hits(wide, strike(candidate), before))
-            keys = ("tone_db", "decay_db", "level_db")
-            closer = sum(trial["shaped"][k] for k in keys) < 0.97 * sum(first[k] for k in keys)
-            return candidate, None if closer else "No closer to the recorded hits"
+            shaped, attacks = _hear_kit(wide, ref, strike(candidate), before)
+            mix = check.measure(swap_tracks(midi, [before.name], [candidate]))
+            heard = {key: mix[key] for key in ("timing", "pitch", "coverage")}
+            score = _average([hit_match(shaped), *heard.values()])
+            trial.update(found, shaped=shaped, attacks=attacks, mix=heard, score=round(score, 4))
+            return trial, candidate
 
+        def hit(trial: Dict[str, Any], candidate: Track) -> Tuple[Track, Optional[str]]:
+            keys = ("tone_db", "decay_db", "level_db")
+            if sum(trial["shaped"][k] for k in keys) >= 0.97 * sum(first[k] for k in keys):
+                return candidate, "No closer to the recorded hits"
+            if (trial["attacks"]["timing"] or 0) < (alone["timing"] or 0) - 0.02:
+                return candidate, "Lower attack match against its stem"
+            return candidate, None
+
+        with ThreadPoolExecutor(3) as pool:
+            striking = list(pool.map(weigh, striking))
+        # The default kit wins a near tie.
+        striking.sort(key=lambda option: -option[0]["score"] - (0.003 if option[0]["program"] == before.program else 0))
         midi, current = _settle(midi, before.name, striking, hit, check, current, "hits")
-        report["drums"] = {"track": before.name, "before": first, "trials": [t for t, _ in striking]}
+        trials = [trial for trial, _ in striking]
+        report["drums"] = {"track": before.name, "before": {**first, "attacks": alone}, "trials": trials}
     return midi, report, {"vocals": singing, "drums": striking}
 
 

@@ -131,10 +131,29 @@ def test_voice_and_kit_follow_their_stems_and_notes_stay() -> None:
 
 def test_the_full_mix_vetoes_a_kit_and_the_next_one_is_tried() -> None:
     references, midi, mix = _recording(53, 16)
-    chosen, report, _ = sounds.choose_sounds(midi, references, Check(mix, veto=(16,)))  # type: ignore[arg-type]
-    first, second = report["drums"]["trials"][:2]
-    assert first["program"] == 16 and not first["chosen"] and first["reason"] == "Lower pitch match in the full mix"
-    assert "reason" in second and next(t for t in chosen.instruments if t.is_drum).program != 16
+    # Each of these kits would lower the pitch match of the mix.
+    check = Check(mix, veto=(8, 16, 24, 25))
+    chosen, report, _ = sounds.choose_sounds(midi, references, check)  # type: ignore[arg-type]
+    trials = report["drums"]["trials"]
+    assert [t["reason"] for t in trials if t["program"] and "Closest" in t["reason"]] == []
+    assert "Lower pitch match in the full mix" in {t["reason"] for t in trials}
+    assert next(t for t in chosen.instruments if t.is_drum).program == 0
+
+
+def test_a_kit_is_judged_by_its_hits_and_the_mix_at_the_recorded_level() -> None:
+    references, midi, mix = _recording(53, 16)
+    # A loud default kit must not win because its attacks fill more of the mix.
+    midi.instruments[1].control_changes.append(pretty_midi.ControlChange(7, 127, 0))
+    _, report, _ = sounds.choose_sounds(midi, references, Check(mix))  # type: ignore[arg-type]
+    trials = report["drums"]["trials"]
+    best = trials[0]
+    assert best["program"] == 16 and best["chosen"]
+    assert best["volume"] == pytest.approx(100, abs=6)
+    assert [t["score"] for t in trials] == sorted((t["score"] for t in trials), reverse=True)
+    assert set(best["mix"]) == {"timing", "pitch", "coverage"}
+    # The attacks are reported on their own. They do not depend on the level.
+    assert best["attacks"]["above_part_db"] == pytest.approx(best["attacks"]["recorded_above_part_db"], abs=1.5)
+    assert best["attacks"]["timing"] > 0.9
 
 
 def test_sounds_that_already_match_are_kept() -> None:
