@@ -32,7 +32,7 @@ from basic_pitch.commandline_printing import (
     failed_to_save,
     file_saved_confirmation,
 )
-from basic_pitch.constants import AUDIO_SAMPLE_RATE
+from basic_pitch.constants import AUDIO_SAMPLE_RATE, CONTOURS_BINS_PER_SEMITONE
 from basic_pitch.drums import DrumTranscriptionConfig, transcribe_drums_audio
 from basic_pitch.inference import (
     DEFAULT_MINIMUM_MIDI_TEMPO,
@@ -83,6 +83,8 @@ class StemProfile:
     reset_pitch_bends: bool = True
     use_audio_velocity: bool = True
     pitch_bend_range_semitones: int = 2
+    # The bundled model's stride-three note head centres each note on the middle contour bin.
+    contour_bin_offset: int = CONTOURS_BINS_PER_SEMITONE // 2
 
 
 DEFAULT_STEM_PROFILES: Dict[str, StemProfile] = {
@@ -485,6 +487,7 @@ def predict_multitrack(
             instrument_program=profile.instrument_program,
             instrument_name=profile.instrument_name,
             monophonic=profile.monophonic,
+            contour_bin_offset=profile.contour_bin_offset,
         )
         inst = (
             stem_midi.instruments[0]

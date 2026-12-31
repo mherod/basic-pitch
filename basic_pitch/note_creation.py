@@ -223,6 +223,71 @@ def filter_monophonic_notes(
     return monophonic
 
 
+def _periodicity(samples: np.ndarray, pitch: int, check_join: bool = False) -> float:
+    """Normalised correlation one period apart, allowing up to half a semitone of drift."""
+    period = AUDIO_SAMPLE_RATE / float(librosa.midi_to_hz(pitch))
+    if len(samples) < 2.5 * period or np.mean(samples**2) < 1e-6:
+        return 0.0
+    centered = samples.astype(np.float64) - np.mean(samples)
+    best = 0.0
+    for lag in range(round(period * 0.972), round(period * 1.029) + 1):
+        left, right = centered[:-lag], centered[lag:]
+        energy = np.dot(left, left) + np.dot(right, right)
+        correlation = float(2 * np.dot(left, right) / (energy + 1e-12))
+        if check_join:
+            # Require continuity at the actual boundary too. Over a longer window
+            # a phase reset or level change can be hidden by steady cycles.
+            mid = len(centered) // 2
+            left, right = centered[mid - lag : mid], centered[mid : mid + lag]
+            energy = np.dot(left, left) + np.dot(right, right)
+            correlation = min(correlation, float(2 * np.dot(left, right) / (energy + 1e-12)))
+        best = max(best, correlation)
+    return best
+
+
+def refine_monophonic_line(events: Sequence[NoteEvent], audio: np.ndarray) -> List[NoteEvent]:
+    """Check short pitch excursions and gapless repetitions against the isolated 22.05 kHz waveform."""
+    corrected = list(events)
+    for i in range(1, len(events) - 1):
+        start, end, pitch, amp, _ = events[i]
+        # A pair of consecutive overtones can obscure the same sustained note.
+        # Each correction must still be supported by its own waveform.
+        prev, following = corrected[i - 1], events[i + 1]
+        if end - start > 0.16 or start - prev[1] > 0.035 or following[0] - end > 0.035:
+            continue
+        # The melody can move by up to a fifth while the detector locks onto an overtone.
+        if abs(prev[2] - following[2]) > 7 or min(abs(pitch - prev[2]), abs(pitch - following[2])) < 7:
+            continue
+        # Use only the interior of the suspect note, never the flanking notes.
+        margin = 0.05 * (end - start)
+        clip = audio[round((start + margin) * AUDIO_SAMPLE_RATE) : round((end - margin) * AUDIO_SAMPLE_RATE)]
+        if len(clip) < 2.5 * AUDIO_SAMPLE_RATE / float(librosa.midi_to_hz(pitch)):
+            continue
+        support, neighbour = max((_periodicity(clip, p), p) for p in (prev[2], following[2]))
+        if support >= 0.85 and support - _periodicity(clip, pitch) >= 0.20:
+            # The old bend belongs to the rejected harmonic.
+            corrected[i] = (start, end, neighbour, amp, None)
+
+    result: List[NoteEvent] = []
+    for note in corrected:
+        start, end, pitch, amp, bends = note
+        if result and result[-1][2] == pitch and abs(result[-1][1] - start) < 1e-6:
+            prev_start, _, _, prev_amp, prev_bends = result[-1]
+            # A real attack, a rest or a phase change interrupts a periodic waveform.
+            radius = min(0.032, start - prev_start, end - start)
+            clip = audio[round((start - radius) * AUDIO_SAMPLE_RATE) : round((start + radius) * AUDIO_SAMPLE_RATE)]
+            if _periodicity(clip, pitch, check_join=True) > 0.97:
+                merged_bends = None
+                if prev_bends or bends:
+                    left = list(prev_bends or [0] * max(1, round((start - prev_start) * AUDIO_SAMPLE_RATE / FFT_HOP)))
+                    right = list(bends or [0] * max(1, round((end - start) * AUDIO_SAMPLE_RATE / FFT_HOP)))
+                    merged_bends = left + right
+                result[-1] = (prev_start, end, pitch, max(prev_amp, amp), merged_bends)
+                continue
+        result.append(note)
+    return result
+
+
 def model_output_to_notes(
     output: Dict[str, np.ndarray],
     onset_thresh: float,
@@ -242,6 +307,7 @@ def model_output_to_notes(
     instrument_program: int = 4,
     instrument_name: str = "",
     monophonic: bool = False,
+    contour_bin_offset: int = 0,
 ) -> Tuple[pretty_midi.PrettyMIDI, List[NoteEvent]]:
     """Convert model output to MIDI
 
@@ -270,6 +336,7 @@ def model_output_to_notes(
         instrument_program: General MIDI program number (default 4, Electric Piano 1).
         instrument_name: Track name assigned to the MIDI instrument.
         monophonic: If True, suppress harmonic ghosts and resolve note overlaps monophonically.
+        contour_bin_offset: Index of the centre within each group of contour bins.
 
     Returns:
         midi : pretty_midi.PrettyMIDI object
@@ -292,7 +359,9 @@ def model_output_to_notes(
         energy_tol=energy_tol,
     )
     if include_pitch_bends:
-        estimated_notes_with_pitch_bend = get_pitch_bends(contours, estimated_notes, smooth=smooth_pitch_bends)
+        estimated_notes_with_pitch_bend = get_pitch_bends(
+            contours, estimated_notes, smooth=smooth_pitch_bends, contour_bin_offset=contour_bin_offset
+        )
     else:
         estimated_notes_with_pitch_bend = [(note[0], note[1], note[2], note[3], None) for note in estimated_notes]
 
@@ -388,6 +457,7 @@ def get_pitch_bends(
     note_events: List[Tuple[int, int, int, float]],
     n_bins_tolerance: int = 25,
     smooth: bool = False,
+    contour_bin_offset: int = 0,
 ) -> List[Tuple[int, int, int, float, Optional[List[Union[int, float]]]]]:
     """Given note events and contours, estimate pitch bends per note.
     Pitch bends are represented as a sequence of evenly spaced midi pitch bend control units
@@ -401,15 +471,18 @@ def get_pitch_bends(
         n_bins_tolerance: Pitch bend estimation range. Defaults to 25.
         smooth: If True, apply parabolic sub-bin interpolation and light temporal smoothing
             to eliminate 33-cent staircase jumps and single-frame outliers.
+        contour_bin_offset: Zero for legacy contours, one for the centre of a three-bin group.
 
     Returns:
         note events with pitch bends
     """
+    if not 0 <= contour_bin_offset < CONTOURS_BINS_PER_SEMITONE:
+        raise ValueError("Contour bin offset must be within one semitone")
     window_length = n_bins_tolerance * 2 + 1
     freq_gaussian = scipy.signal.windows.gaussian(window_length, std=5)
     note_events_with_pitch_bends: List[Tuple[int, int, int, float, Optional[List[Union[int, float]]]]] = []
     for start_idx, end_idx, pitch_midi, amplitude in note_events:
-        freq_idx = int(np.round(midi_pitch_to_contour_bin(pitch_midi)))
+        freq_idx = int(np.round(midi_pitch_to_contour_bin(pitch_midi))) + contour_bin_offset
         freq_start_idx = np.max([freq_idx - n_bins_tolerance, 0])
         freq_end_idx = np.min([N_FREQ_BINS_CONTOURS, freq_idx + n_bins_tolerance + 1])
 
@@ -423,6 +496,9 @@ def get_pitch_bends(
         pb_shift = n_bins_tolerance - np.max([0, n_bins_tolerance - freq_idx])
 
         peak_indices = np.argmax(pitch_bend_submatrix, axis=1)
+        if contour_bin_offset:
+            # In a gated frame every bin ties. Argmax would bend all the way down.
+            peak_indices[~np.any(pitch_bend_submatrix, axis=1)] = pb_shift
         if not smooth:
             bends: Optional[List[Union[int, float]]] = list(
                 peak_indices - pb_shift

@@ -495,6 +495,7 @@ def predict_from_audio(
     instrument_program: int = 4,
     instrument_name: str = "",
     monophonic: bool = False,
+    contour_bin_offset: int = 0,
 ) -> Tuple[
     Dict[str, np.ndarray],
     pretty_midi.PrettyMIDI,
@@ -532,9 +533,13 @@ def predict_from_audio(
             instrument_program=instrument_program,
             instrument_name=instrument_name,
             monophonic=monophonic,
+            contour_bin_offset=contour_bin_offset,
         )
+        if monophonic and note_events:
+            note_events = infer.refine_monophonic_line(note_events, audio_arr)
         if use_audio_velocity and note_events:
             note_events = infer.apply_audio_velocity(note_events, audio_arr, sample_rate=AUDIO_SAMPLE_RATE)
+        if (use_audio_velocity or monophonic) and note_events:
             midi_data = infer.note_events_to_midi(
                 note_events,
                 multiple_pitch_bends=multiple_pitch_bends,

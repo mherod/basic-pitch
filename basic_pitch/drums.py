@@ -117,6 +117,26 @@ def _pick_band_onsets(
     return hits
 
 
+def _is_kick_tail(previous: int, idx: int, kick: np.ndarray, mid: np.ndarray, fps: float) -> bool:
+    """Reject a short burst of spectral flux during an already decaying kick."""
+    window = max(1, round(0.07 * fps))
+    if idx - previous > 0.2 * fps or idx - previous < window or idx + window > kick.size:
+        return False
+
+    before = kick[idx - window : idx]
+    after = kick[idx : idx + window]
+    peak = np.max(after)
+    # Require both falling low-band RMS and a weaker peak than the last
+    # strike (~2 dB each). A local rebound or a new mid-band attack can
+    # still signal a softer strike in a roll.
+    return bool(
+        np.mean(after**2) < 0.8**2 * np.mean(before**2)
+        and peak < 0.8 * np.max(kick[previous : previous + window])
+        and peak < 1.5 * np.min(before[-3:])
+        and np.max(mid[idx : idx + window]) < 0.8 * np.max(mid[previous : previous + window])
+    )
+
+
 def transcribe_drums_audio(
     audio: np.ndarray,
     sample_rate: int = DRUM_SAMPLE_RATE,
@@ -184,7 +204,11 @@ def transcribe_drums_audio(
         min_ioi_frames=int(round(config.kick_min_ioi_s * fps)),
         active_mask=active_mask,
     )
+    previous_kick = None
     for idx, strength in kick_hits:
+        if previous_kick is not None and _is_kick_tail(previous_kick, idx, kick_energy, mid_energy, fps):
+            continue
+        previous_kick = idx
         t = float(frame_times[idx])
         drum_inst.notes.append(
             pretty_midi.Note(
