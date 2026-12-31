@@ -95,6 +95,18 @@ def test_a_melody_a_chord_and_a_held_note_are_no_siren() -> None:
     assert find_sirens(np.zeros(4 * RATE), RATE) == [] and find_sirens(np.zeros(10), RATE) == []
 
 
+@pytest.mark.parametrize("rest, sirens", [(1.6, 0), (0.5, 0), (0.02, 1)])
+def test_a_tune_that_slides_between_long_notes_is_no_siren(rest: float, sirens: int) -> None:
+    times, keys, now = [], [], 0.0
+    for key in (60, 67, 64, 72):
+        times += [now, now + rest]
+        keys += [key, key]
+        now += rest + 0.8
+    seconds = np.arange(round(times[-1] * RATE)) / RATE
+    line = _tone(np.interp(seconds, times, keys))
+    assert len(find_sirens(_put(times[-1] + 2, (1, line)), RATE)) == sirens
+
+
 ECHOES = [(1.0, 1.0), (1.36, 0.7), (1.72, 0.5), (1.9, 0.8), (2.26, 0.35)]
 
 

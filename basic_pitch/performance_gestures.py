@@ -100,8 +100,16 @@ def _glides(pitch: np.ndarray, step: float) -> bool:
     """Tell whether a line travels far in one direction without a rest. A melody does not.
 
     A melody moves in jumps, so nearly all of its travel falls in a few frames. A glide spreads it.
+    A tune can slide between its notes too. It rests on them along the way, while a siren only waits
+    where it turns.
     """
-    slope = np.gradient(ndimage.gaussian_filter1d(pitch, 2)) / step
+    smooth = ndimage.gaussian_filter1d(pitch, 2)
+    size = round(0.3 / step)
+    still = ndimage.maximum_filter1d(smooth, size) - ndimage.minimum_filter1d(smooth, size) < 0.3
+    rests = [float(np.median(smooth[a:b])) for a, b in _regions(still)]
+    if sum(smooth.min() + 2 < rest < smooth.max() - 2 for rest in rests) >= 2:
+        return False
+    slope = np.gradient(smooth) / step
     for moving in (slope > _SLOW, slope < -_SLOW):
         for a, b in _regions(moving):
             if (b - a) * step < _GLIDE or abs(pitch[b - 1] - pitch[a]) < _FAR:
