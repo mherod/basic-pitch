@@ -594,6 +594,10 @@ def predict_multitrack(
             from basic_pitch.performance_drums import refine_tempo
 
             resolved_tempo = refine_tempo(stems_audio["drums"], stems_sr, resolved_tempo)
+        if performance:
+            from basic_pitch.tempo_review import review_tempo
+
+            resolved_tempo = review_tempo(stems_audio, stems_sr, resolved_tempo)
         print(f"Detected tempo: {resolved_tempo:.1f} BPM")
 
     if set(sound_labels).intersection(stems_audio):
