@@ -16,7 +16,9 @@ from basic_pitch.performance_comparison import render_comparison, transcode_sour
 from basic_pitch.performance_corrections import correct_performance
 from basic_pitch.performance_evaluation import _decode, _select, evaluate_audio
 from basic_pitch.performance_file import write_midi
+from basic_pitch.performance_mixer import SourceSounds, save_mixer
 from basic_pitch.performance_page import write_review_page
+from basic_pitch.performance_probes import report_probes
 from basic_pitch.performance_render import play_tracks, render_performances
 from basic_pitch.performance_review import review_performance
 from basic_pitch.performance_sounds import (
@@ -91,12 +93,13 @@ def _publish(stage: Path, target: Path, overwrite: bool) -> None:
     files = [file for file in stage.rglob("*") if file.is_file()]
     for file in files:
         dest = target / file.relative_to(stage)
-        if dest.parent.is_symlink() or (dest.parent.exists() and not dest.parent.is_dir()) or dest.is_dir():
+        folders = [folder for folder in dest.parents if target in folder.parents]
+        if dest.is_dir() or any(f.is_symlink() or (f.exists() and not f.is_dir()) for f in folders):
             raise FileExistsError(f"Cannot write performance output: {dest}")
     obsolete = _obsolete(stage, target)
     for file in files:
         dest = target / file.relative_to(stage)
-        dest.parent.mkdir(exist_ok=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         file.replace(dest)
     for file in obsolete:
         file.unlink()
@@ -179,7 +182,7 @@ def _save_source_sounds(
     references: Sequence[StemReference],
     evidence: Mapping[str, StemEvidence],
     check: MixCheck,
-) -> List[Dict[str, str]]:
+) -> Tuple[List[Dict[str, str]], Optional[SourceSounds]]:
     """Add a local instrument made from this recording. Nothing here goes into the ZIP."""
     folder = stage / "sounds"
     folder.mkdir(exist_ok=True)
@@ -187,7 +190,7 @@ def _save_source_sounds(
     midi, report = build_source_sounds(after, references, font)
     if midi is None:
         print("No voice or drum part could use sounds from this recording")
-        return []
+        return [], None
     report["file"] = write_midi(midi, folder / "source-sounds.mid")
     report["measured"] = measure_source_sounds(midi, references, font, evidence, check)
     level = loudness(_decode(stage / "performance.mp3"), 16000)
@@ -200,7 +203,8 @@ def _save_source_sounds(
         if (folder / f"{stem}-enhanced.mp3").exists() and "sound" in report.get(stem, {}):
             sound = report[stem]["sound"]
             options.append({"stem": stem, "sound": sound, "file": f"sounds/{stem}-enhanced.mp3", "note": note})
-    return options
+    labels = {"vocals": "Source voice", "drums": "Source hits"}
+    return options, SourceSounds(midi, font, {s: labels[s] for s in labels if "sound" in report.get(s, {})})
 
 
 def save_package(
@@ -219,12 +223,17 @@ def save_package(
     allow_pitch: bool = True,
     match_sounds: bool = True,
     source_sounds: bool = False,
+    style: str = "default",
+    stems_dir: Optional[Path] = None,
+    studies: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> None:
     """Keep the source recording separate from the rendered comparison and its portable archive.
 
     The references hold the separated stems and the tracks made from each. They decide between
     ways to play a stem, choose sounds, and check every part alone. With corrections, small edits
-    are tested as well. Every exported file describes the final performance.
+    are tested as well, and the rock style adds other guitar and bass sounds to them. The mixer
+    takes stereo stems from stems_dir. The studies go into the probe report with every edit that
+    was tried. Every exported file describes the final performance.
     """
     target = _destination(source, output)
     if not after.instruments:
@@ -249,7 +258,7 @@ def save_package(
         # The right kit comes first. A corrected hit on the wrong kit can measure worse than a wrong hit.
         if check is not None and corrections:
             print("Looking for lost attacks, split notes and uneven drum hits...")
-            after, references, choices["edits"] = try_edits(after, references, check)
+            after, references, choices["edits"] = try_edits(after, references, check, style)
             edited = [edit for edit in choices["edits"] if edit["accepted"]]
             parts = _replay(parts, after, [n for edit in edited for n in edit.get("tracks", [edit["track"]])])
         if any(choices.values()):
@@ -316,7 +325,9 @@ def save_package(
             choices=choices,
             files=saved,
         )
-        for name, data in (("riffs", riffs), ("review", review)):
+        settings = {"corrections": corrections, "match_sounds": match_sounds, "style": style}
+        probes = report_probes(review, studies or {}, settings)
+        for name, data in (("riffs", riffs), ("review", review), ("probes", probes)):
             (stage / f"{name}.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         render_comparison(
             stage / "before.mp3",
@@ -338,11 +349,24 @@ def save_package(
             path = stage / "stems" / f"{item.stem}-source.mp3"
             encode_audition(item.samples, item.rate, evidence[item.stem].level_db, path)
         auditions = save_auditions(after, tried, evidence, stage / "sounds")
+        mixes: List[Dict[str, Any]] = []
+        local_sounds = None
         if check is not None and source_sounds:
             print("Building local sounds from this recording...")
-            auditions += _save_source_sounds(stage, after, references, evidence, check)
+            options, local_sounds = _save_source_sounds(stage, after, references, evidence, check)
+            auditions += options
+        if references:
+            print("Building a mixer with the original stems...")
+            mixer = save_mixer(stage / "mixer", source.stem, after, references, stems_dir, local_sounds)
+            mixes = mixer["presets"]
         write_review_page(
-            stage / "index.html", source.stem, review, repeats=repeats, local_source=True, auditions=auditions
+            stage / "index.html",
+            source.stem,
+            review,
+            repeats=repeats,
+            local_source=True,
+            auditions=auditions,
+            mixes=mixes,
         )
         _publish(stage, target, overwrite)
     if attempts:

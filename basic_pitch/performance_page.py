@@ -208,6 +208,14 @@ def _chips(stems: Mapping[str, Any], local_source: bool) -> str:
     return f'<div class="listen" role="group" aria-label="Listen to">{mix}{"".join(chips)}</div>'
 
 
+def _mixer(mixes: Sequence[Mapping[str, Any]]) -> str:
+    """Link to the mixer, opened on its first mixes."""
+    if not mixes:
+        return ""
+    links = "".join(f'<a href="mixer/index.html#{escape(mix["key"])}">{escape(mix["name"])}</a>' for mix in mixes[:3])
+    return f'<div class="mixer"><b>Mix the parts yourself</b>{links}</div>'
+
+
 def _evaluation(data: Dict[str, Any]) -> str:
     issues = "".join(
         _cue(float(issue["start"]), issue["reason"], issue["duration"], issue["part"], issue.get("stem", "mix"))
@@ -269,6 +277,7 @@ def write_review_page(
     local_source: bool = False,
     repeats: Sequence[Mapping[str, Any]] = (),
     auditions: Sequence[Mapping[str, str]] = (),
+    mixes: Sequence[Mapping[str, Any]] = (),
 ) -> None:
     """Keep user-supplied strings in escaped text nodes and all media URLs relative.
 
@@ -283,6 +292,7 @@ def write_review_page(
         notes=f"{notes:,}",
         heading="Jump to a change" if review["changed"] else "Both versions match",
         chips=_chips(stems, local_source),
+        mixer=_mixer(mixes),
         choices=_choices(review.get("choices") or {}, auditions),
         repeats=_repeats(repeats),
         trial_tab='<button aria-pressed="false" aria-controls="trial" hidden></button>' if auditions else "",
@@ -340,6 +350,11 @@ button {font:inherit; color:inherit; background:transparent; border:0; cursor:po
 .listen [aria-pressed=true],.listen [aria-pressed=true]:hover {
   background:#e9f6ef; border-color:#e9f6ef; color:#15262c
 }
+.mixer {display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:14px; padding-top:14px;
+  border-top:1px solid #35464f; font-size:.84rem}
+.mixer b {margin-right:8px}
+.mixer a {color:#acedd7; text-decoration:none; border:1px solid #526267; border-radius:99px; padding:6px 13px}
+.mixer a:hover {background:#293942}
 h3 {font-size:.92rem; margin:20px 0 6px}
 .corrections details {border-top:1px solid #d7dcd7}
 .corrections details summary {padding:10px 0}
@@ -399,6 +414,7 @@ $trial_audio
 <p>Switch versions at the same point in the song. A and B share the same bass and drum hits.
 B can use a different drum kit. A stem's solo versions are equally loud.</p>
 <p role="alert" hidden>Playback failed. Keep the audio files beside this page and extract the entire ZIP if needed.</p>
+$mixer
 </section>
 $corrections
 $choices
@@ -416,6 +432,7 @@ $cues
 <a href="performance.mid" download>Download MIDI ↓</a><a href="before.mid" download>First pass MIDI</a>
 <a href="performance.csv" download>Note events</a>
 <a href="riffs.json" download>Repeated phrases</a><a href="review.json" download>Review data</a>
+<a href="probes.json" download>Every check and edit</a>
 </nav>
 </main>
 <script>

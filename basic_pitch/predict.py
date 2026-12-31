@@ -227,6 +227,13 @@ def main() -> None:
         "Requires --performance-package.",
     )
     parser.add_argument(
+        "--render-style",
+        choices=("default", "rock"),
+        default="default",
+        help="Rock also tries muted and driven guitars and a picked bass on the same notes, and keeps each only if it "
+        "is closer to the recording alone and in the mix. Requires --performance-package.",
+    )
+    parser.add_argument(
         "--render-mp3",
         action="store_true",
         help="Render the performance MIDI with FluidSynth and FFmpeg. Requires --performance.",
@@ -321,6 +328,8 @@ def main() -> None:
     for option in ("no_corrections", "no_sound_matching", "source_sounds"):
         if getattr(args, option) and not args.performance_package:
             parser.error(f"--{option.replace('_', '-')} requires --performance-package")
+    if args.render_style != "default" and (args.no_corrections or not args.performance_package):
+        parser.error("--render-style requires --performance-package with corrections")
     if args.render_mp3 and not args.performance:
         parser.error("--render-mp3 requires --performance")
     if args.performance and not args.stems_dir:
@@ -419,6 +428,7 @@ def main() -> None:
                 corrections=not args.no_corrections,
                 match_sounds=not args.no_sound_matching,
                 source_sounds=args.source_sounds,
+                render_style=args.render_style,
             )
         else:
             predict_and_save(

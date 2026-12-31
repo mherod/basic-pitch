@@ -203,6 +203,8 @@ def test_every_export_follows_the_kept_corrections(
     monkeypatch.setattr(tools + "correct_performance", corrections)
     monkeypatch.setattr(tools + "MixCheck", Mock())
     monkeypatch.setattr(tools + "encode_audition", lambda wave, rate, level, out: out.write_bytes(b"stem"))
+    monkeypatch.setattr(tools + "save_mixer", Mock(return_value={"presets": []}))
+    monkeypatch.setattr(tools + "try_edits", lambda midi, references, check, style: (midi, references, []))
     monkeypatch.setattr("basic_pitch.performance_render.check_renderer", Mock())
     monkeypatch.setattr("basic_pitch.predict.Model", Mock(return_value=Mock(spec=Model)))
     monkeypatch.setattr("basic_pitch.stems.librosa.load", Mock(return_value=(np.zeros(22050), 22050)))
@@ -324,15 +326,21 @@ def test_recorded_audio_and_its_sounds_stay_out_of_the_archive(tmp_path: Path) -
     private = {"source.mp3", "stems/vocals-source.mp3", "stems/drums-source.mp3"}
     private |= {f"sounds/{name}" for name in ("source-sounds.sf2", "source-sounds.mid", "report.json")}
     private |= {f"sounds/{name}-enhanced.mp3" for name in ("mix", "vocals", "drums")}
+    private |= {f"mixer/{name}" for name in ("index.html", "original-vocals.mp3", "tracks/vocals-original.js")}
     assert private <= local
     with ZipFile(target / "package.zip") as archive:
         names = set(archive.namelist())
         shared = archive.read("index.html").decode()
     assert {"stems/vocals-midi.mp3", "stems/drums-before.mp3", "review.json"} <= names
-    assert not names & private and not any(name.startswith("sounds/") for name in names)
+    assert not names & private and not any(name.startswith(("sounds/", "mixer/")) for name in names)
     assert "-source.mp3" not in shared and "sounds/" not in shared and 'id="trial"' not in shared
+    assert "mixer/" not in shared
     page = (target / "index.html").read_text()
     assert "stems/vocals-source.mp3" in page and "sounds/mix-enhanced.mp3" in page
+    assert 'href="mixer/index.html#original">Original vocals + MIDI band</a>' in page
+    probes = json.loads((target / "probes.json").read_text())
+    outcomes = {probe["probe"]: probe["outcome"] for probe in probes["probes"]}
+    assert outcomes["Drum kit"] == "kept" and outcomes["Struck notes"] == "not run" and "probes.json" in names
     # Another sound was chosen by its stem. The portable MIDI still uses channel 10 and the same hits.
     review = json.loads((target / "review.json").read_text())
     assert set(review["choices"]["sounds"]) == {"vocals", "drums"}

@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, replace
 import json
 import os
 import pathlib
+import tempfile
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import librosa
@@ -918,16 +919,20 @@ def predict_multitrack_and_save(
     corrections: bool = True,
     match_sounds: bool = True,
     source_sounds: bool = False,
+    render_style: str = "default",
 ) -> None:
     """Save transcriptions. performance_package bundles an A/B review and implies performance and MP3.
 
     With corrections, the package keeps small timing and pitch edits that bring playback closer to
     the recording. A tuning strength of zero leaves pitches alone. With match_sounds, it plays the
     voice and drums with the General MIDI sounds closest to their stems. source_sounds adds a local
-    folder of instruments made from this recording, which stays out of the ZIP.
+    folder of instruments made from this recording, which stays out of the ZIP. The rock render
+    style also tries other guitar and bass sounds for the same notes.
     """
     if source_sounds and not performance_package:
         raise ValueError("Source sounds require a performance package")
+    if render_style != "default" and not (performance_package and corrections):
+        raise ValueError("A render style requires a performance package with corrections")
     out_dir = pathlib.Path(output_directory)
     if performance_package:
         from basic_pitch.performance_package import check_destinations, save_package
@@ -960,13 +965,17 @@ def predict_multitrack_and_save(
             raise IOError(f"  🚨 {review_path} already exists and would be overwritten.")
         first_pass: List[pretty_midi.PrettyMIDI] = []
         references: List["StemReference"] = []
+        studies: Dict[str, Dict[str, Any]] = {}
+        # The mixer plays the separated stems in stereo, so keep their files until the package is done.
+        scratch = tempfile.TemporaryDirectory() if performance_package and not (stems_dir or save_stems) else None
+        stems_out = pathlib.Path(scratch.name) if scratch else out_dir if save_stems else None
         stem_results, merged_midi = predict_multitrack(
             pathlib.Path(audio_path),
             model_or_model_path=model,
             demucs_model=demucs_model,
             demucs_device=demucs_device,
             stems_dir=stems_dir,
-            save_stems_dir=out_dir if save_stems else None,
+            save_stems_dir=stems_out,
             include_drums=include_drums,
             midi_tempo=midi_tempo,
             auto_tempo=auto_tempo,
@@ -984,6 +993,7 @@ def predict_multitrack_and_save(
             performance=performance,
             on_first_pass=first_pass.append if performance_package else None,
             on_reference=references.append if performance_package else None,
+            on_probe=studies.__setitem__ if performance_package else None,
         )
 
         if save_midi and not performance_package:
@@ -1019,7 +1029,12 @@ def predict_multitrack_and_save(
                 allow_pitch=auto_tune_strength != 0,
                 match_sounds=match_sounds,
                 source_sounds=source_sounds,
+                style=render_style,
+                stems_dir=pathlib.Path(stems_dir) if stems_dir else (stems_out or out_dir) / f"{basename}_stems",
+                studies=studies,
             )
+            if scratch is not None:
+                scratch.cleanup()
             continue
 
         if review_riffs or refine_riffs:
