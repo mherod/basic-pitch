@@ -76,7 +76,7 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
     monkeypatch.setattr("sys.argv", args)
     monkeypatch.setattr("basic_pitch.predict.Model", Mock(return_value=Mock(spec=Model)))
     monkeypatch.setattr("basic_pitch.performance_render.check_renderer", Mock())
-    pipeline.render.side_effect = lambda midi, rate, mp3, **kwargs: mp3.write_bytes(b"render")
+    pipeline.render.side_effect = lambda versions, rate: [mp3.write_bytes(b"render") for _, _, mp3 in versions]
     pipeline.compare.side_effect = lambda before, after, out, starts, duration: out.write_bytes(b"pairs")
     pipeline.evaluate.return_value = {
         "before": {"timing": 0.3},
@@ -85,13 +85,14 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
         "parts": {},
     }
     monkeypatch.setattr("basic_pitch.performance_package.evaluate_audio", pipeline.evaluate)
-    monkeypatch.setattr("basic_pitch.performance_package.render_performance", pipeline.render)
+    monkeypatch.setattr("basic_pitch.performance_package.render_performances", pipeline.render)
     monkeypatch.setattr("basic_pitch.performance_package.render_comparison", pipeline.compare)
     main()
     pipeline.separate.assert_called_once()
     assert pipeline.separate.call_args.kwargs["demucs_model_name"] == "htdemucs_6s"
     assert pipeline.infer.call_count == 2  # Once per pitched stem.
-    assert pipeline.render.call_count == 2
+    pipeline.render.assert_called_once()  # Both versions together, so they share a gain.
+    assert [mp3.name for _, _, mp3 in pipeline.render.call_args.args[0]] == ["before.mp3", "performance.mp3"]
     pipeline.evaluate.assert_called_once()
     ref, first, final = pipeline.evaluate.call_args.args
     assert (ref, first.name, final.name) == (source, "before.mp3", "performance.mp3")

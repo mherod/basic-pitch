@@ -14,7 +14,7 @@ import soundfile as sf
 
 from basic_pitch.inference import Model
 from basic_pitch.performance import arrange
-from basic_pitch.performance_render import check_renderer, render_performance
+from basic_pitch.performance_render import check_renderer, render_performance, render_performances
 from basic_pitch.predict import main
 from basic_pitch.stems import predict_multitrack, predict_multitrack_and_save
 
@@ -135,3 +135,23 @@ def test_render_plays_gm_percussion(tmp_path: Path) -> None:
     assert np.std(samples[6000:7700]) > 0.001
     assert np.std(samples[:4000]) < 0.0001
     assert mp3.stat().st_size > 1000
+
+
+@pytest.mark.skipif(not shutil.which("fluidsynth"), reason="optional render tool")
+def test_versions_keep_shared_parts_equally_loud(tmp_path: Path) -> None:
+    drums = pretty_midi.Instrument(0, is_drum=True)
+    drums.notes.append(pretty_midi.Note(70, 38, 0.1, 0.2))
+    chords = [pretty_midi.Instrument(program) for program in (30, 61, 81)]
+    for chord in chords:
+        chord.notes = [pretty_midi.Note(127, pitch, 1.5, 2.5) for pitch in (48, 52, 55, 60, 64, 67)]
+    before, after = pretty_midi.PrettyMIDI(), pretty_midi.PrettyMIDI()
+    before.instruments.append(drums)
+    after.instruments.extend([drums, *chords])
+    alone, first, final = (tmp_path / name for name in ("alone.wav", "first.wav", "final.wav"))
+    render_performance(before, 22050, alone)
+    render_performances([(before, first, None), (after, final, None)], 22050)
+    solo, a, b = (np.abs(sf.read(str(path))[0][:22050]).max() for path in (alone, first, final))
+    assert a == pytest.approx(b, rel=0.01)
+    # The loud chords set the level of both versions. On its own, A would play louder.
+    assert solo > 1.2 * a
+    assert np.abs(sf.read(str(final))[0]).max() == pytest.approx(0.84, abs=0.01)

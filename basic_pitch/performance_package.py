@@ -14,7 +14,7 @@ from basic_pitch.performance import performance_events
 from basic_pitch.performance_comparison import render_comparison, transcode_source
 from basic_pitch.performance_evaluation import evaluate_audio, evaluate_parts
 from basic_pitch.performance_page import write_review_page
-from basic_pitch.performance_render import render_performance
+from basic_pitch.performance_render import render_performances
 from basic_pitch.performance_review import review_performance
 from basic_pitch.sound_events import SoundEvent, save_sound_events
 
@@ -98,9 +98,13 @@ def save_package(
         review.update(
             bpm=bpm, resolution=after.resolution, notes=len(events), comparison_order=["before", "performance"]
         )
-        render_performance(before, sample_rate, mp3=stage / "before.mp3")
-        render_performance(
-            after, sample_rate, wav=stage / "performance.wav" if wav else None, mp3=stage / "performance.mp3"
+        # A louder arrangement must not make the unchanged bass and drums quieter in B than in A.
+        render_performances(
+            [
+                (before, None, stage / "before.mp3"),
+                (after, stage / "performance.wav" if wav else None, stage / "performance.mp3"),
+            ],
+            sample_rate,
         )
         print("Checking the timing and pitch of both renders against the recording...")
         evaluation = evaluate_audio(source, stage / "before.mp3", stage / "performance.mp3")
