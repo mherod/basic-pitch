@@ -54,7 +54,7 @@ def clear_breaks(track: pretty_midi.Instrument, breaks: Sequence[Break]) -> pret
     result = deepcopy(track)
     for start, end in breaks:
         kept: List[pretty_midi.Note] = []
-        for note in sorted(result.notes, key=lambda n: n.start):
+        for note in result.notes:
             inside = start + 0.02 <= note.start < end - _EARLY
             held = note.start < start + 0.02 and note.end > start + 0.02
             if not inside and not held:
