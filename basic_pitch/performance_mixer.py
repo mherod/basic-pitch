@@ -207,7 +207,9 @@ def save_mixer(
     mixes: Dict[str, Any] = {}
     alone = np.zeros((frames, 2), dtype=np.float32)
     order = [part for part in ("vocals", "guitar", "drums", "bass", "piano") if part in parts]
-    for part in (*order, *(part for part in parts if part not in order)):
+    for index, part in enumerate((*order, *(part for part in parts if part not in order))):
+        # A saved stem can have any name, such as "lead guitar" or one in another script.
+        safe = part if re.fullmatch(r"[a-z0-9_]+", part) else f"part_{index + 1}"
         waves: Dict[str, np.ndarray] = {}
         label = _LABELS.get(part, part.replace("_", " ").capitalize())
         names = {"original": "Original", "midi": "MIDI"}
@@ -233,7 +235,7 @@ def save_mixer(
         if not waves:
             continue
         sources = {
-            source: {**pack_track(tracks_dir, f"{part}-{source}", wave), "label": names[source]}
+            source: {**pack_track(tracks_dir, f"{safe}-{source}", wave), "label": names[source]}
             for source, wave in waves.items()
         }
         rows.append({"key": part, "label": label, "sources": sources})

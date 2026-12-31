@@ -132,6 +132,17 @@ def test_stereo_stems_and_local_sounds_become_choices(tmp_path: Path) -> None:
     assert page["presets"][1]["name"] == "Source voice + MIDI band"
 
 
+@needs_ffmpeg
+def test_a_saved_stem_can_have_any_name(tmp_path: Path) -> None:
+    midi = song(line("Lead guitar", melody(8), 30), line("Гитара", melody(8), 25))
+    wave = fit(play(midi, midi.instruments[:1], RATE), SECONDS, RATE)
+    references = [StemReference(n.lower(), wave, RATE, (n,), (n,)) for n in ("Lead guitar", "Гитара")]
+    page = save_mixer(tmp_path / "mixer", "Song", midi, references)
+    assert [row["label"] for row in page["rows"]] == ["Lead guitar", "Гитара"]
+    files = {source["id"] for row in page["rows"] for source in row["sources"].values()}
+    assert len(files) == 4 and all((tmp_path / "mixer" / "tracks" / f"{name}.js").exists() for name in files)
+
+
 def test_mixes_use_only_sources_that_exist() -> None:
     every = {part: {"original", "midi"} for part in ("vocals", "drums", "bass", "other")}
     mixes = {mix["key"]: mix["parts"] for mix in choose_mixes(every)}
