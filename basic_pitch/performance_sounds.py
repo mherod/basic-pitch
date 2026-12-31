@@ -71,7 +71,8 @@ def _same_voice(wave: np.ndarray, glides: Sequence[pretty_midi.Note], sung: Sequ
     """Tell whether the glides have the singer's tone. Without enough evidence, assume they do not.
 
     A synth lead in the vocal stem keeps a spectrum of its own. Compare each glide with its
-    nearest sung notes, and expect no more distance than between the sung notes themselves.
+    nearest sung notes, and expect about the distance that the sung notes keep between
+    themselves. Slides are louder and more open than an average syllable, so allow a fifth more.
     """
     spectra = voice_spectra(wave, len(wave) // (ev._RATE // 100))
 
@@ -93,7 +94,7 @@ def _same_voice(wave: np.ndarray, glides: Sequence[pretty_midi.Note], sung: Sequ
         distance = np.sqrt(np.mean((x[:, None] - b[None]) ** 2, axis=2))
         return np.asarray(np.sort(distance, axis=1)[:, skip : skip + 4].mean(axis=1))
 
-    return bool(np.median(nearest(a, 0)) <= np.percentile(nearest(b, 1), 75))
+    return bool(np.median(nearest(a, 0)) <= 1.2 * np.percentile(nearest(b, 1), 75))
 
 
 def choose_route(item: stems.StemReference, midi: Midi, check: MixCheck) -> Tuple[str, List[Dict[str, Any]]]:
