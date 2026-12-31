@@ -67,7 +67,7 @@ _LABELS = {
     "tone": "tone match",
 }
 _BANDS = (35, 80, 160, 315, 630, 1250, 2500, 5000, 9500, 15000)
-_LATE = 0.06  # A sound that speaks later than this is slow by nature.
+_LATE = 0.1  # A soft bass can speak 90 ms after its note. A sound later than this is a swell.
 _ACCENTS = (1.0, 0.5, 0.0)
 _DRIVEN = (0.25, 0.35, 0.5, float("inf"))  # Drive guitar notes at least this long, in seconds.
 STYLES = ("default", "rock")

@@ -98,6 +98,14 @@ def test_a_sound_that_speaks_late_starts_earlier() -> None:
     assert early.start == 0 and early.end == 0.4
 
 
+@pytest.mark.parametrize("delay", [0.0, 0.01, 0.09])
+@pytest.mark.parametrize("step", [0.12, 0.4])
+def test_the_delay_of_a_soft_sound_is_not_taken_from_the_next_note(delay: float, step: float) -> None:
+    times = [round(0.5 + step * i, 2) for i in range(16)]
+    part = line("Bass", [(40, t, t + 0.9 * step) for t in times], 79)
+    assert sound_delay(part, _attacks([t + delay for t in times])) == pytest.approx(delay, abs=0.003)
+
+
 def test_rock_guitars_keep_every_note() -> None:
     chords = [(key, t, t + 0.9) for t in (0.5, 1.5) for key in (40, 47, 52)]
     part = line("Guitar", [*chords, *((45, 3 + 0.2 * i, 3.1 + 0.2 * i) for i in range(4))], 25)

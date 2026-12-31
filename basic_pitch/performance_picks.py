@@ -101,11 +101,17 @@ def sound_delay(track: pretty_midi.Instrument, attacks: np.ndarray) -> float:
     starts = np.unique([note.start for note in track.notes])
     if len(times) < 4 or not len(starts):
         return 0.0
-    after = np.clip(np.searchsorted(times, starts), 1, len(times) - 1)
-    gaps = np.stack([times[after - 1] - starts, times[after] - starts])
+    # A soft sound can reach its peak closer to the next note than to its own. Find the usual delay
+    # first. Take the shortest that fits, since steady notes also fit one step later.
+    lags = np.arange(-2, 16)
+    frames = np.rint(100 * starts).astype(int)[:, None] + lags
+    heard = np.where(frames < len(attacks), attacks[np.clip(frames, 0, len(attacks) - 1)], 0).mean(axis=0)
+    usual = float(lags[np.argmax(heard >= 0.9 * heard.max())]) / 100
+    after = np.clip(np.searchsorted(times, starts + usual), 1, len(times) - 1)
+    gaps = np.stack([times[after - 1], times[after]]) - starts - usual
     nearest = np.take_along_axis(gaps, np.argmin(np.abs(gaps), axis=0)[None], axis=0)[0]
-    near = nearest[np.abs(nearest) < 0.08]
-    return float(np.median(near)) if len(near) >= len(starts) / 4 else 0.0
+    near = nearest[np.abs(nearest) < 0.04]
+    return usual + float(np.median(near)) if len(near) >= len(starts) / 4 else 0.0
 
 
 def shift_notes(track: pretty_midi.Instrument, seconds: float) -> pretty_midi.Instrument:
