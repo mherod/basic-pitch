@@ -35,6 +35,7 @@ from basic_pitch.commandline_printing import (
 )
 from basic_pitch.constants import AUDIO_SAMPLE_RATE, CONTOURS_BINS_PER_SEMITONE
 from basic_pitch.drums import DrumTranscriptionConfig, transcribe_drums_audio
+from basic_pitch.reattacks import check_drum_tempo, join_reattacks
 from basic_pitch.riff_review import RiffReview, review_repeats
 from basic_pitch.riffs import find_riffs
 from basic_pitch.tonality import Tonality, estimate_tonality
@@ -60,6 +61,7 @@ from basic_pitch.sound_events import (
 )
 
 DEFAULT_DEMUCS_MODEL = "htdemucs"
+DEFAULT_STEM_FLOOR_DB = -44.0
 STEM_TRACK_ORDER = ("vocals", "other", "guitar", "piano", "bass", "drums")
 
 # Demucs puts airhorns with the vocals, where they are written as false notes. Notes that start this close to a detected
@@ -300,6 +302,20 @@ def load_stems_from_dir(
     return stems, sample_rate
 
 
+def _stem_floor(stems: Mapping[str, npt.NDArray[np.float32]], sample_rate: int, db: float) -> float:
+    """Use one reference for all parts, independent of the recording's master gain."""
+    reference = 0.0
+    block = round(0.1 * sample_rate)
+    for audio in stems.values():
+        if not audio.size:
+            continue
+        levels = librosa.feature.rms(y=audio, frame_length=block, hop_length=block)[0]
+        # A recording of isolated strikes can be silent for over 95% of its length.
+        # Limit how far a single transient can raise the reference in that case.
+        reference = max(reference, float(np.percentile(levels, 95)), 0.1 * float(levels.max()))
+    return float(reference * 10.0 ** (db / 20.0))
+
+
 def merge_stem_instruments(
     stem_results: Sequence[StemTranscriptionResult],
     midi_tempo: float,
@@ -368,6 +384,8 @@ def predict_multitrack(
     auto_tune_strength: float = 0.0,
     review_riffs: bool = False,
     refine_riffs: bool = False,
+    stem_floor_db: Optional[float] = DEFAULT_STEM_FLOOR_DB,
+    refine_reattacks: bool = False,
 ) -> Tuple[Dict[str, StemTranscriptionResult], pretty_midi.PrettyMIDI]:
     """Separate an audio mix into stems and transcribe them into a multi-track MIDI.
 
@@ -390,10 +408,14 @@ def predict_multitrack(
         auto_tune_strength: Optional pitch stabilisation for monophonic stems, from 0 (off) to 1.
         review_riffs: Group similar passages and expose discrepancies on each melodic result.
         refine_riffs: Correct short pitch errors only if repeats and local audio agree. Implies review.
+        stem_floor_db: Minimum melodic level in dB relative to the strongest stem. None disables this floor.
+        refine_reattacks: Join false retriggers inside a measured pulse on polyphonic stems.
 
     Returns:
         Tuple of ``(results_by_stem, merged_multitrack_midi)``. Detected sounds are included under their label.
     """
+    if stem_floor_db is not None and (not np.isfinite(stem_floor_db) or stem_floor_db > 0):
+        raise ValueError("Stem floor must be a finite, non-positive dB value")
     if not 0 <= auto_tune_strength <= 1:
         raise ValueError("Tuning strength must be between 0 and 1")
     model = model_or_model_path if isinstance(model_or_model_path, Model) else Model(model_or_model_path)
@@ -418,7 +440,6 @@ def predict_multitrack(
         resolved_tempo = float(midi_tempo)
     elif detect_tempo:
         resolved_tempo = estimate_tempo(mix_audio, AUDIO_SAMPLE_RATE)
-        print(f"Detected tempo: {resolved_tempo:.1f} BPM")
     else:
         resolved_tempo = float(DEFAULT_MINIMUM_MIDI_TEMPO)
 
@@ -431,6 +452,11 @@ def predict_multitrack(
             device=demucs_device,
             save_stems_dir=save_stems_dir,
         )
+
+    if detect_tempo:
+        if refine_reattacks and "drums" in stems_audio:
+            resolved_tempo = check_drum_tempo(stems_audio["drums"], stems_sr, resolved_tempo)
+        print(f"Detected tempo: {resolved_tempo:.1f} BPM")
 
     for label in sound_labels:
         events = [event for event in sound_events if event.label == label]
@@ -446,6 +472,7 @@ def predict_multitrack(
             ],
         )
 
+    minimum_rms = _stem_floor(stems_audio, stems_sr, stem_floor_db) if stem_floor_db is not None else None
     profiles: Dict[str, StemProfile] = dict(DEFAULT_STEM_PROFILES)
     if stem_profiles:
         profiles.update(stem_profiles)
@@ -497,6 +524,7 @@ def predict_multitrack(
             auto_tempo=False,
             energy_tolerance=profile.energy_tolerance,
             rms_gate_db=profile.rms_gate_db,
+            minimum_rms=minimum_rms,
             use_audio_velocity=profile.use_audio_velocity,
             smooth_pitch_bends=profile.smooth_pitch_bends,
             pitch_bend_range_semitones=pitch_bend_range_semitones,
@@ -513,6 +541,13 @@ def predict_multitrack(
             if stem_midi.instruments
             else pretty_midi.Instrument(program=profile.instrument_program, name=profile.instrument_name)
         )
+        if refine_reattacks and not profile.monophonic:
+            before = len(note_events)
+            note_events = join_reattacks(
+                note_events, inst, stem_wave, stems_sr, resolved_tempo, tonality.tuning_cents if tonality else 0.0
+            )
+            if len(note_events) < before:
+                print(f"Joined {before - len(note_events)} split notes on {inst.name}")
         results[stem_name] = StemTranscriptionResult(
             stem_name=stem_name,
             instrument=inst,
@@ -578,6 +613,8 @@ def predict_multitrack_and_save(
     auto_tune_strength: float = 0.0,
     review_riffs: bool = False,
     refine_riffs: bool = False,
+    stem_floor_db: Optional[float] = DEFAULT_STEM_FLOOR_DB,
+    refine_reattacks: bool = False,
 ) -> None:
     """Run multi-track stem transcription for each input audio file and save outputs."""
     out_dir = pathlib.Path(output_directory)
@@ -607,6 +644,8 @@ def predict_multitrack_and_save(
             auto_tune_strength=auto_tune_strength,
             review_riffs=review_riffs,
             refine_riffs=refine_riffs,
+            stem_floor_db=stem_floor_db,
+            refine_reattacks=refine_reattacks,
         )
 
         if save_midi:

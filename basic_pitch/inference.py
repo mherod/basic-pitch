@@ -499,6 +499,7 @@ def predict_from_audio(
     contour_bin_offset: int = 0,
     tonality: Optional[Tonality] = None,
     auto_tune_strength: float = 0.0,
+    minimum_rms: Optional[float] = None,
 ) -> Tuple[
     Dict[str, np.ndarray],
     pretty_midi.PrettyMIDI,
@@ -514,8 +515,8 @@ def predict_from_audio(
     with no_tf_warnings():
         model_output = run_inference_from_audio(audio_arr, model_or_model_path, debug_file)
         decoded_output = (
-            infer.apply_rms_gate(model_output, audio_arr, rms_gate_db=rms_gate_db)
-            if rms_gate_db is not None
+            infer.apply_rms_gate(model_output, audio_arr, rms_gate_db=rms_gate_db, minimum_rms=minimum_rms)
+            if rms_gate_db is not None or minimum_rms is not None
             else model_output
         )
         min_note_len = int(np.round(minimum_note_length / 1000 * (AUDIO_SAMPLE_RATE / FFT_HOP)))

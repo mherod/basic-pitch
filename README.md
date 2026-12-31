@@ -165,12 +165,43 @@ All upstream flags remain unchanged. This fork adds:
 | `--tune-strength` | 0–1 | 0.45 with auto-tune | Set the amount directly. Zero disables correction. |
 | `--review-riffs` | flag | off | Write a separate `<name>_riffs.json` file with repeat locations and pitch differences. |
 | `--refine-riffs` | flag | off | Also repair short pitch errors when other copies and the isolated recording agree. Includes `--review-riffs`. |
+| `--stem-floor-db` | dB ≤ 0 | `-44` | Suppress melodic leakage relative to the strongest stem in multitrack mode. |
+| `--no-stem-floor` | flag | off | Use only the individual stem gates, as in previous versions. |
+| `--refine-reattacks` | flag | off | Check the automatic tempo against the drums and join false same-key attacks within a pulse on polyphonic stems. |
 | `--energy-tolerance` | int (frames) | `11` | Max consecutive below-threshold frames bridged within a note (lower values keep staccato notes crisp). |
 | `--rms-gate-db` | float (dB) | `None` | Suppress note/onset activations when frame RMS is below this dB relative to the 95th percentile (e.g. `-30`). |
 | `--audio-velocity` | flag | `False` | Modulate MIDI note velocities using local audio loudness. |
 | `--smooth-pitch-bends` | flag | `False` | Apply parabolic sub-bin contour interpolation, smoothing, and end-of-note zero pitch-bend reset. |
 | `--pitch-bend-range` | int (semitones) | `2` | MIDI pitch wheel range; emits RPN `0,0` Pitch Bend Sensitivity CCs when `!= 2`. |
 | `--overwrite` | flag | `False` | Overwrite existing output files instead of raising `IOError`. |
+
+### Reduce stem leakage and false attacks
+
+```sh
+basic-pitch --model-serialization onnx --separate-stems --demucs-model htdemucs_6s \
+  --auto-tune --refine-riffs --refine-reattacks output song.wav
+```
+
+An almost silent stem can produce loud MIDI notes when the model normalizes background spill.
+The decoder now checks each melodic frame against both its own gate and a shared threshold.
+It measures RMS in 100 ms blocks and uses the strongest stem's 95th percentile as a reference.
+For sparse recordings, the reference stays within 20 dB of the loudest block. The default
+threshold sits 44 dB below that reference. This assumes all stems share the same gain.
+If a quiet instrument disappears, try `--stem-floor-db -55` or `--no-stem-floor`.
+Drums contribute to the reference but keep their own detector.
+
+With `--refine-reattacks`, the decoder checks for a regular sixteenth-note pulse near two
+touching notes of the same pitch. It joins them only when the waveform continues through
+the split and shows distinct attacks at the surrounding pulse boundaries. The first note's
+velocity, the second note's end and the MIDI pitch-wheel timing are preserved. It skips rests,
+drums and monophonic stems. Very soft attacks may still sound continuous. Leave this option
+off for free timing or deliberate subdivisions within a pulse.
+
+When this option is on, strong repeating drum attacks one and two beats apart can correct
+an ambiguous tempo estimate. Set `--midi-tempo` to keep a known tempo. The decoder applies
+the joins before comparing riffs and exporting notes. The CLI reports the number of joins.
+Both multitrack Python entry points accept `stem_floor_db=-44.0` (or `None` to disable it)
+and `refine_reattacks=True`. The single-track path is unchanged.
 
 ### Steadier vocals and bass
 

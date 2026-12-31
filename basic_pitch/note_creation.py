@@ -55,12 +55,13 @@ NoteEvent = Tuple[float, float, int, float, Optional[Sequence[Union[int, float]]
 def apply_rms_gate(
     output: Dict[str, np.ndarray],
     audio: np.ndarray,
-    rms_gate_db: float,
+    rms_gate_db: Optional[float],
     sample_rate: int = AUDIO_SAMPLE_RATE,
     hop_length: int = FFT_HOP,
     dilate_frames: int = 2,
+    minimum_rms: Optional[float] = None,
 ) -> Dict[str, np.ndarray]:
-    """Suppress model note/onset activations on frames below a relative RMS floor.
+    """Suppress note/onset activations below the stem or mix RMS floor.
 
     Because Basic Pitch's NormalizedLog layer min-max normalizes every 2-second window
     independently, silent or bleed-only sections (especially in separated stems) get
@@ -70,15 +71,19 @@ def apply_rms_gate(
     Args:
         output: Raw model output dictionary containing 'note', 'onset', and 'contour'.
         audio: Mono audio waveform corresponding to output.
-        rms_gate_db: Relative threshold in dB below the 95th-percentile RMS (e.g. -30.0).
+        rms_gate_db: Relative threshold in dB below the 95th-percentile RMS, or None for the shared floor alone.
         sample_rate: Sample rate of audio.
         hop_length: STFT/CQT hop length matching model annotation frames.
         dilate_frames: Number of frames to expand active regions on each side so note
             attacks and releases near the gate boundary are preserved.
+        minimum_rms: Optional lower bound in linear amplitude, measured against the
+            mix so that quiet bleed cannot set its own threshold.
 
     Returns:
         A shallow-copied model output dictionary with gated 'note' and 'onset' arrays.
     """
+    if minimum_rms is not None and (not np.isfinite(minimum_rms) or minimum_rms < 0):
+        raise ValueError("minimum_rms must be finite and nonnegative")
     n_frames = output["note"].shape[0]
     if n_frames == 0:
         return {k: v.copy() for k, v in output.items()}
@@ -91,13 +96,18 @@ def apply_rms_gate(
         dst_x = np.linspace(0.0, 1.0, num=n_frames)
         rms_aligned = np.interp(dst_x, src_x, rms)
         ref_rms = float(np.percentile(rms_aligned, 95))
-        if ref_rms < 1e-7:
-            active_mask = np.zeros(n_frames, dtype=bool)
+        if rms_gate_db is None:
+            active_mask = rms_aligned >= (minimum_rms or 0.0)
+        elif ref_rms < 1e-7:
+            # A sparse instrument may be silent at the 95th percentile.
+            active_mask = rms_aligned >= minimum_rms if minimum_rms else np.zeros(n_frames, dtype=bool)
         else:
             db = 20.0 * np.log10((rms_aligned + 1e-9) / ref_rms)
             active_mask = db >= rms_gate_db
-            if dilate_frames > 0 and np.any(active_mask):
-                active_mask = scipy.ndimage.binary_dilation(active_mask, iterations=dilate_frames)
+            if minimum_rms is not None:
+                active_mask &= rms_aligned >= minimum_rms
+        if dilate_frames > 0 and np.any(active_mask):
+            active_mask = scipy.ndimage.binary_dilation(active_mask, iterations=dilate_frames)
 
     mask = active_mask[:, np.newaxis].astype(output["note"].dtype)
     return {

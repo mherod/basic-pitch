@@ -16,6 +16,7 @@
 # limitations under the License.
 
 import argparse
+import math
 import os
 import pathlib
 import traceback
@@ -143,6 +144,16 @@ def main() -> None:
         help="Suppress note activations when frame RMS is below this many dB from the 95th percentile (e.g. -30).",
     )
     parser.add_argument(
+        "--stem-floor-db",
+        type=float,
+        help="Minimum melodic level relative to the strongest stem (default -44 dB).",
+    )
+    parser.add_argument(
+        "--no-stem-floor",
+        action="store_true",
+        help="Use only each stem's own RMS gate. Useful for very quiet instruments.",
+    )
+    parser.add_argument(
         "--audio-velocity",
         default=False,
         action="store_true",
@@ -153,6 +164,11 @@ def main() -> None:
         default=False,
         action="store_true",
         help="Use sub-bin parabolic interpolation, smoothing, and zero-reset for pitch bends.",
+    )
+    parser.add_argument(
+        "--refine-reattacks",
+        action="store_true",
+        help="Join split notes on polyphonic stems when a single rhythmic pulse and continuous audio support them.",
     )
     parser.add_argument(
         "--review-riffs",
@@ -248,6 +264,15 @@ def main() -> None:
         help="Skip the melodia trick.",
     )
     args = parser.parse_args()
+    if args.refine_reattacks and not (args.separate_stems or args.stems_dir):
+        parser.error("--refine-reattacks requires --separate-stems or --stems-dir")
+    if args.no_stem_floor or args.stem_floor_db is not None:
+        if not (args.separate_stems or args.stems_dir):
+            parser.error("Stem level controls require --separate-stems or --stems-dir")
+        if args.no_stem_floor and args.stem_floor_db is not None:
+            parser.error("Choose either --no-stem-floor or --stem-floor-db")
+        if args.stem_floor_db is not None and (not math.isfinite(args.stem_floor_db) or args.stem_floor_db > 0):
+            parser.error("--stem-floor-db must be a finite, non-positive dB value")
     if (args.review_riffs or args.refine_riffs) and not (args.separate_stems or args.stems_dir):
         parser.error("Riff analysis requires --separate-stems or --stems-dir")
     if args.detect_sound and not (args.separate_stems or args.stems_dir):
@@ -287,7 +312,9 @@ def main() -> None:
 
     try:
         if args.separate_stems or args.stems_dir:
-            from basic_pitch.stems import predict_multitrack_and_save
+            from basic_pitch.stems import DEFAULT_STEM_FLOOR_DB, predict_multitrack_and_save
+
+            stem_floor = args.stem_floor_db if args.stem_floor_db is not None else DEFAULT_STEM_FLOOR_DB
 
             predict_multitrack_and_save(
                 audio_path_list,
@@ -312,6 +339,8 @@ def main() -> None:
                 auto_tune_strength=strength,
                 review_riffs=args.review_riffs,
                 refine_riffs=args.refine_riffs,
+                stem_floor_db=None if args.no_stem_floor else stem_floor,
+                refine_reattacks=args.refine_reattacks,
             )
         else:
             predict_and_save(
