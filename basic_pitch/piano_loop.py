@@ -10,6 +10,9 @@ from scipy.signal import correlate
 from basic_pitch.constants import AUDIO_SAMPLE_RATE as SR
 from basic_pitch.note_creation import MIDI_OFFSET, NoteEvent, model_frames_to_time
 
+# The decoder can place a first-beat attack a few frames before the restart.
+RESTART_SLACK = 0.05
+
 
 @dataclass(frozen=True)
 class Anchor:
@@ -71,10 +74,13 @@ def _period(audio: np.ndarray, bpm: float) -> Optional[Tuple[int, int, float]]:
 
 
 def _anchors(events: Sequence[NoteEvent], starts: Tuple[float, ...], duration: float) -> List[Anchor]:
-    """Cluster same-key attacks in time, allowing one vote per repetition."""
+    """Cluster same-key attacks in time, allowing one vote per repetition.
+
+    An attack just before a restart counts towards the next pass, so its offset can be slightly negative.
+    """
     by_pitch: Dict[int, List[Tuple[float, int]]] = defaultdict(list)
     for time, _, pitch, _, _ in events:
-        copy = int((time - starts[0]) // duration)
+        copy = int((time - starts[0] + RESTART_SLACK) // duration)
         if 0 <= copy < len(starts):
             by_pitch[pitch].append((time - starts[copy], copy))
 
@@ -95,9 +101,11 @@ def _anchors(events: Sequence[NoteEvent], starts: Tuple[float, ...], duration: f
 
 def _similarity(audio: np.ndarray, at: float, peers: List[float]) -> float:
     """Compare the same local passage, including the attack, with its other copies."""
+    # Start every copy later by the same amount when one opens the recording.
+    lead = min(round(0.02 * SR), *(round(time * SR) for time in (at, *peers)))
 
     def snippet(time: float) -> np.ndarray:
-        first = round(time * SR) - round(0.02 * SR)
+        first = round(time * SR) - lead
         return audio[first : first + round(0.18 * SR)]
 
     local = snippet(at)
@@ -204,7 +212,7 @@ def review_piano_loop(
     reserved: Dict[int, List[Tuple[float, float]]] = defaultdict(list)
     checks = []
     for anchor in anchors:
-        if anchor.support == count or not 0.025 <= anchor.offset <= duration - 0.18:
+        if anchor.support == count or anchor.offset > duration - 0.18:
             continue
         pitch = anchor.pitch
         col = pitch - MIDI_OFFSET

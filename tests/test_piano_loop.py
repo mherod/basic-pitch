@@ -143,6 +143,32 @@ def test_final_pass_included_with_opening_rest_and_missing_closing_attacks(
         assert any(pitch == 60 + step and abs(start - expected_start) < 0.015 for pitch, start in applied)
 
 
+@pytest.mark.parametrize("silent", [False, True])
+@pytest.mark.parametrize("wobble", [0.0, 0.012])
+@pytest.mark.parametrize("intro_seconds,dropped", [(0, 0), (0, 4), (4, 4), (0, 9)])
+def test_first_beat_attack_is_checked_across_the_restart(
+    intro_seconds: int, dropped: int, wobble: float, silent: bool
+) -> None:
+    events, audio, output = _fixture(first_offset=0.0, intro_seconds=intro_seconds)
+    at = intro_seconds + dropped * 4.0
+    frame = int(np.argmin(np.abs(model_frames_to_time(len(output["note"])) - at)))
+    output["note"][frame : frame + 12, 60 - MIDI_OFFSET] = 0.22
+    if silent:
+        audio[round(at * SR) : round((at + 0.18) * SR)] = 0
+    # Decode the first beat alternately early and late, so its attacks straddle the restart.
+    events = [
+        (max(0.0, s + (wobble if round((s - intro_seconds) / 4) % 2 else -wobble)), e, pitch, amp, bend)
+        for s, e, pitch, amp, bend in events
+        if pitch != 60 or abs(s - at) > 1e-6
+    ]
+    loop = review_piano_loop(events, audio, output, 120, refine=True)
+    assert loop is not None and len(loop.starts) == 10
+    assert [a.support for a in loop.anchors if a.pitch == 60] == [9]
+    applied = [c.start for c in loop.checks if c.applied and c.pitch == 60]
+    assert applied == ([] if silent else [pytest.approx(at, abs=0.015)])
+    assert {c.pitch for c in loop.checks if c.applied} <= {60, TARGET}
+
+
 @pytest.mark.parametrize("mode", ["off", "review", "refine", "held_bend", "new_bend"])
 def test_saved_piano_matches_report(tmp_path: Path, mode: str) -> None:
     events, audio, output = _fixture()
