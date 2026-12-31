@@ -67,6 +67,11 @@ class MixCheck:
         return ev._measure(self.ref, self.listen(midi, fonts), 0, len(self.ref.active))
 
 
+def _brief(scores: Mapping[str, Any]) -> Dict[str, Any]:
+    """Keep the mix measurements that a choice depends on."""
+    return {key: scores[key] for key in ("timing", "pitch", "coverage")}
+
+
 def _harm(old: Mapping[str, Any], new: Mapping[str, Any], tolerance: float = 0.01) -> Optional[str]:
     """Name the first mix measurement that a change makes clearly worse."""
     for key, label in (("timing", "attack match"), ("pitch", "pitch match"), ("coverage", "sound coverage")):
@@ -138,7 +143,7 @@ def choose_route(item: stems.StemReference, midi: Midi, check: MixCheck) -> Tupl
         played = stems.track_melody(wave, "melody")
         contour = stems.compare_contours(line, played, np.ones(count, dtype=bool))
         slides = stems.compare_contours(line, played, glides)
-        mix = check.measure(candidate)
+        mix = _brief(check.measure(candidate))
         alone = [scores["timing"], scores["pitch"], scores["coverage"], stems.followed(contour)]
         return {
             "route": name,
@@ -146,10 +151,8 @@ def choose_route(item: stems.StemReference, midi: Midi, check: MixCheck) -> Tupl
             "stem": {k: scores[k] for k in ("timing", "pitch", "coverage", "missing_seconds")},
             "melody": contour,
             "glide_match": stems.followed(slides),
-            "mix": {k: mix[k] for k in ("timing", "pitch", "coverage")},
-            "score": round(
-                0.6 * _average(alone) + 0.4 * _average([mix[k] for k in ("timing", "pitch", "coverage")]), 4
-            ),
+            "mix": mix,
+            "score": round(0.6 * _average(alone) + 0.4 * _average([*mix.values()]), 4),
         }
 
     with ThreadPoolExecutor(3) as pool:
@@ -264,7 +267,7 @@ def _settle(
         candidate, reason = finish(trial, candidate)
         if reason is None:
             option = swap_tracks(midi, [name], [candidate])
-            measured = trial.get("mix") or check.measure(option)
+            measured = trial["mix"] = trial.get("mix") or _brief(check.measure(option))
             reason = _harm(current, measured)
             if reason is None:
                 midi, current, settled = option, measured, True
@@ -331,17 +334,19 @@ def _choose_strings(
         return midi, None
     # The ensemble comes first, so another sound has to be clearly closer.
     options.sort(key=lambda option: voice_distance(option[0]) + (0.3 if option[0]["program"] != STRINGS[0] else 0.0))
-    before, current, settled = compare_voice(recorded, play(*(t for t, _ in homes))), check.measure(midi), False
+    current, settled = _brief(check.measure(midi)), False
+    report = {"track": names[0], "tracks": names, "before": compare_voice(recorded, play(*(t for t, _ in homes)))}
     for trial, tracks in options:
         trial.update(chosen=False, reason="Less close")
         if settled:
             continue
         option = swap_tracks(midi, names, tracks)
-        reason = _harm(current, check.measure(option))
+        trial["mix"] = _brief(check.measure(option))
+        reason = _harm(current, trial["mix"])
         if reason is None:
             midi, settled = option, True
         trial.update(chosen=settled, reason=reason or "Closest to the recorded strings")
-    return midi, {"track": names[0], "tracks": names, "before": before, "trials": [t for t, _ in options]}
+    return midi, {**report, "mix_before": current, "trials": [t for t, _ in options]}
 
 
 def choose_sounds(
@@ -374,7 +379,7 @@ def choose_sounds(
     midi, bowed = _choose_strings(midi, references, check)
     if bowed:
         report["strings"] = bowed
-    current = check.measure(midi) if singing or striking else {}
+    current = _brief(check.measure(midi)) if singing or striking else {}
 
     if singer and singing:
         backing = _backing(references, "vocals")
@@ -393,8 +398,9 @@ def choose_sounds(
             trial.update(found)
             return candidate, None
 
+        report["vocals"] = {"track": singer.name, "before": {**old, **levels}, "mix_before": current}
         midi, current = _settle(midi, singer.name, singing, phrase, check, current, "voice")
-        report["vocals"] = {"track": singer.name, "before": {**old, **levels}, "trials": [t for t, _ in singing]}
+        report["vocals"]["trials"] = [trial for trial, _ in singing]
 
     if drummer and striking:
         wide, before = recorded("drums", RATE), drummer
@@ -407,8 +413,7 @@ def choose_sounds(
             candidate = shape_velocities(candidate, wide, strike(candidate))
             candidate, found = balance(candidate, midi, by_stem["drums"], _backing(references, "drums"))
             shaped, attacks = _hear_kit(wide, ref, strike(candidate), before)
-            mix = check.measure(swap_tracks(midi, [before.name], [candidate]))
-            heard = {key: mix[key] for key in ("timing", "pitch", "coverage")}
+            heard = _brief(check.measure(swap_tracks(midi, [before.name], [candidate])))
             score = _average([hit_match(shaped), *heard.values()])
             trial.update(found, shaped=shaped, attacks=attacks, mix=heard, score=round(score, 4))
             return trial, candidate
@@ -425,9 +430,9 @@ def choose_sounds(
             striking = list(pool.map(weigh, striking))
         # The default kit wins a near tie.
         striking.sort(key=lambda option: -option[0]["score"] - (0.003 if option[0]["program"] == before.program else 0))
-        midi, current = _settle(midi, before.name, striking, hit, check, current, "hits")
-        trials = [trial for trial, _ in striking]
-        report["drums"] = {"track": before.name, "before": {**first, "attacks": alone}, "trials": trials}
+        report["drums"] = {"track": before.name, "before": {**first, "attacks": alone}, "mix_before": current}
+        midi, _ = _settle(midi, before.name, striking, hit, check, current, "hits")
+        report["drums"]["trials"] = [trial for trial, _ in striking]
     return midi, report, {"vocals": singing, "drums": striking}
 
 

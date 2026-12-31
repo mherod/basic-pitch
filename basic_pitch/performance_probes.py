@@ -56,7 +56,7 @@ def _sounds(choice: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
             trial["reason"],
             choice.get("tracks", [choice["track"]]),
             solo={"before": choice["before"], "after": {k: v for k, v in trial.items() if k not in skipped}},
-            mix={"after": trial["mix"]} if "mix" in trial else None,
+            mix={"before": choice["mix_before"], "after": trial["mix"]} if "mix" in trial else None,
         )
         for trial in choice["trials"]
     ]

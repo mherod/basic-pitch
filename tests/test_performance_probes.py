@@ -28,6 +28,7 @@ def _review() -> Dict[str, Any]:
                 "drums": {
                     "track": "Drums",
                     "before": {"level_db": 4.0},
+                    "mix_before": {"timing": 0.65},
                     "trials": [
                         {"program": 16, "chosen": False, "reason": "Lower pitch", "mix": {"timing": 0.8}, "score": 0.7},
                         {"program": 0, "chosen": True, "reason": "Closest", "mix": {"timing": 0.7}, "score": 0.6},
@@ -66,6 +67,7 @@ def test_each_probe_says_what_it_proposed_and_why_it_was_kept() -> None:
     assert probes["Siren in one line"]["outcome"] == "nothing proposed"
     kits = probes["Drum kit"]["proposals"]
     assert [(kit["solo"]["after"]["program"], kit["accepted"]) for kit in kits] == [(16, False), (0, True)]
+    assert kits[1]["mix"] == {"before": {"timing": 0.65}, "after": {"timing": 0.7}}
     assert report["studies"]["tempo"]["bpm"] == 120.0
     assert report["mix"]["after"] == {key: value for key, value in SCORES.items() if key != "lag_ms"}
     assert report["stems"]["guitar"]["status"] == "compared"

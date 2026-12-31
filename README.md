@@ -234,8 +234,8 @@ variation is kept. Repeated drum patterns are checked too. Results are under
 
 The package tries more than one way to play the vocal and drum stems. It renders
 each one, compares it with the stem, and rejects any that make the full mix less
-accurate. The player lists every result with its reason under **Parts and sounds
-chosen by comparing each with its stem**.
+accurate. The player lists every result with its reason under **Parts, hits
+and sounds chosen by comparing each with its stem**.
 
 - **Slides in a vocal stem** can be sung or come from a synth. The package plays
   the slides as a separate lead, as part of the singing, and both ways together.

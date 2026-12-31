@@ -126,6 +126,8 @@ def test_voice_and_kit_follow_their_stems_and_notes_stay() -> None:
         trial = next(trial for trial in report[stem]["trials"] if trial["chosen"])
         assert trial[before] < report[stem]["before"][before] and trial["reason"].startswith("Closest")
         assert sum(trial["chosen"] for trial in report[stem]["trials"]) == 1
+        # The report shows what the full mix gained or lost with the new sound.
+        assert set(trial["mix"]) == set(report[stem]["mix_before"]) == {"timing", "pitch", "coverage"}
         assert len(options[stem]) == len(report[stem]["trials"])
 
 
