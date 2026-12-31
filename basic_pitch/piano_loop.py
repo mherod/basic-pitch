@@ -140,8 +140,17 @@ def review_piano_loop(
     beats, samples, similarity = match
     duration = samples / SR
     origin = max(0.0, min(e[0] for e in events) - 0.05)
-    last = min(len(audio) / SR, max(e[1] for e in events) + duration * 0.1)
-    count = int((last - origin) / duration)
+    origin_sample = round(origin * SR)
+    count = (len(audio) - origin_sample) // samples
+    if count < 8:
+        return None
+    powers = [
+        float(np.mean(audio[origin_sample + i * samples : origin_sample + (i + 1) * samples] ** 2, dtype=np.float64))
+        for i in range(count)
+    ]
+    floor = max(1e-8, 0.01 * max(powers))
+    while count > 0 and powers[count - 1] < floor:
+        count -= 1
     if count < 8:
         return None
     starts = tuple(origin + i * duration for i in range(count))

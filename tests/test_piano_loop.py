@@ -102,6 +102,28 @@ def test_repetition_cannot_override_local_evidence(case: str) -> None:
     assert not any(check.applied for check in loop.checks)
 
 
+@pytest.mark.parametrize("passes,outro_seconds", [(8, 0), (10, 0), (10, 20)])
+def test_final_pass_included_when_closing_attacks_are_missing(passes: int, outro_seconds: int) -> None:
+    events, audio, output = _fixture()
+    end_time = passes * 4.0
+    audio = audio[: passes * 4 * SR]
+    frames = int(np.searchsorted(model_frames_to_time(len(output["note"])), end_time)) + 4
+    output = {name: values[:frames] for name, values in output.items()}
+    if outro_seconds:
+        audio = np.concatenate([audio, np.zeros(outro_seconds * SR, dtype=np.float32)])
+        pad = outro_seconds * 87
+        output = {name: np.pad(values, ((0, pad), (0, 0))) for name, values in output.items()}
+    closing = {(passes - 1) * 4.0 + step * 0.25 + 0.04 for step in (14, 15)}
+    events = [e for e in events if e[0] < end_time and not any(abs(e[0] - t) < 1e-6 for t in closing)]
+    loop = review_piano_loop(events, audio, output, 120, refine=True)
+    assert loop is not None and len(loop.starts) == passes
+    applied = [(c.pitch, c.start) for c in loop.checks if c.applied]
+    assert len(applied) == 3
+    for step in (14, 15):
+        expected_start = (passes - 1) * 4.0 + step * 0.25 + 0.04
+        assert any(pitch == 60 + step and abs(start - expected_start) < 0.015 for pitch, start in applied)
+
+
 @pytest.mark.parametrize("mode", ["off", "review", "refine", "held_bend", "new_bend"])
 def test_saved_piano_matches_report(tmp_path: Path, mode: str) -> None:
     events, audio, output = _fixture()
