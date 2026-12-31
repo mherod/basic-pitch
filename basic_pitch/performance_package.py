@@ -1,0 +1,123 @@
+"""Export one portable listening session from a single performance transcription."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Union
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+
+import pretty_midi
+
+from basic_pitch.inference import save_note_events
+from basic_pitch.performance import performance_events
+from basic_pitch.performance_comparison import render_comparison, transcode_source
+from basic_pitch.performance_page import write_review_page
+from basic_pitch.performance_render import render_performance
+from basic_pitch.performance_review import review_performance
+from basic_pitch.sound_events import SoundEvent, save_sound_events
+
+if TYPE_CHECKING:
+    from basic_pitch.stems import StemTranscriptionResult
+
+
+def _destination(source: Path, output: Path) -> Path:
+    return output / (source.stem + "_basic_pitch")
+
+
+def check_destinations(sources: Sequence[Union[Path, str]], output: Path, overwrite: bool) -> None:
+    """Fail before separation if two inputs would write the same package or replace an input."""
+    targets = [_destination(Path(source), output) for source in sources]
+    if len({p.name.casefold() for p in targets}) != len(targets):
+        raise ValueError("Choose inputs with distinct file stems for each performance package")
+    inputs = [Path(source).resolve() for source in sources]
+    for target in targets:
+        if target.is_symlink() or (target.exists() and (not overwrite or not target.is_dir())):
+            raise FileExistsError(f"Performance package already exists: {target}")
+        if any(target.resolve() in source.parents for source in inputs):
+            raise ValueError(f"An input is inside the output package: {target}")
+
+
+def _publish(stage: Path, target: Path, overwrite: bool) -> None:
+    """Publish only after both renders and the archive succeed. Preserve unrelated files on refresh."""
+    if not target.exists():
+        stage.rename(target)
+        return
+    if not overwrite or target.is_symlink():
+        raise FileExistsError(f"Performance package already exists: {target}")
+    files = [file for file in stage.rglob("*") if file.is_file()]
+    for file in files:
+        dest = target / file.relative_to(stage)
+        if dest.parent.is_symlink() or (dest.parent.exists() and not dest.parent.is_dir()) or dest.is_dir():
+            raise FileExistsError(f"Cannot write performance output: {dest}")
+    for file in files:
+        dest = target / file.relative_to(stage)
+        dest.parent.mkdir(exist_ok=True)
+        file.replace(dest)
+
+
+def save_package(
+    source: Path,
+    output: Path,
+    before: pretty_midi.PrettyMIDI,
+    after: pretty_midi.PrettyMIDI,
+    parts: Mapping[str, "StemTranscriptionResult"],
+    riffs: Dict[str, Any],
+    sample_rate: int,
+    wav: bool,
+    overwrite: bool,
+    sounds: Optional[Sequence[SoundEvent]] = None,
+) -> None:
+    """Keep the source recording separate from the rendered comparison and its portable archive."""
+    target = _destination(source, output)
+    if not after.instruments:
+        raise ValueError(f"No playable notes detected in {source.name}")
+    with TemporaryDirectory(dir=output, prefix=".basic-pitch-") as tmp:
+        stage = Path(tmp) / "package"
+        (stage / "parts").mkdir(parents=True)
+        before.write(str(stage / "before.mid"))
+        after.write(str(stage / "performance.mid"))
+        bpm = float(after.get_tempo_changes()[1][0])
+        for name, part in parts.items():
+            if not part.instrument.notes:
+                continue
+            if "/" in name or "\\" in name:
+                raise ValueError(f"Invalid stem name: {name}")
+            solo = pretty_midi.PrettyMIDI(initial_tempo=bpm, resolution=after.resolution)
+            solo.instruments.append(part.instrument)
+            solo.write(str(stage / "parts" / f"{name}.mid"))
+
+        # Export the played velocities and wheel ranges, including unmodified tracks.
+        events = [event for track in after.instruments for event in performance_events(track)]
+        save_note_events(sorted(events, key=lambda e: (e[0], e[2])), stage / "performance.csv")
+        if sounds is not None:
+            save_sound_events(sounds, stage / "sound_events.csv")
+        review = review_performance(before, after)
+        review.update(
+            bpm=bpm, resolution=after.resolution, notes=len(events), comparison_order=["before", "performance"]
+        )
+        for name, data in (("riffs", riffs), ("review", review)):
+            (stage / f"{name}.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+        render_performance(before, sample_rate, mp3=stage / "before.mp3")
+        render_performance(
+            after, sample_rate, wav=stage / "performance.wav" if wav else None, mp3=stage / "performance.mp3"
+        )
+        render_comparison(
+            stage / "before.mp3",
+            stage / "performance.mp3",
+            stage / "comparison.mp3",
+            review["starts"],
+            review["duration"],
+        )
+        write_review_page(stage / "index.html", source.stem, review)
+        # Archive only the generated performance. The local source copy and any
+        # separately requested audio stems or sample banks stay out of the ZIP.
+        files = sorted(file for file in stage.rglob("*") if file.is_file())
+        with ZipFile(stage / "package.zip", "x") as archive:
+            for file in files:
+                compression = ZIP_STORED if file.suffix == ".mp3" else ZIP_DEFLATED
+                archive.write(file, file.relative_to(stage).as_posix(), compress_type=compression)
+        transcode_source(source, stage / "source.mp3")
+        _publish(stage, target, overwrite)
+    print(f"Saved {len(events)} notes at {bpm:g} BPM. Listen at {target / 'index.html'}")
+    print(f"Saved performance package to {target / 'package.zip'}")

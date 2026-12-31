@@ -23,6 +23,7 @@ import traceback
 
 from basic_pitch import (
     ICASSP_2022_MODEL_PATH,
+    ONNX_PRESENT,
     FilenameSuffix,
     build_icassp_2022_model_path,
 )
@@ -46,7 +47,7 @@ def main() -> None:
     parser.add_argument(
         "--model-path",
         type=str,
-        default=ICASSP_2022_MODEL_PATH,
+        default=None,
         help="path to the saved model directory. Defaults to a ICASSP 2022 model. "
         "The preferred model is determined by the first library available in "
         "[tensorflow, coreml, tensorflow-lite, onnx]",
@@ -203,6 +204,11 @@ def main() -> None:
         help="Separate six stems or reuse --stems-dir, refine timing, and shape a General MIDI performance.",
     )
     parser.add_argument(
+        "--performance-package",
+        action="store_true",
+        help="Run --performance and save MIDI parts, first and final renders, an A/B review page and a ZIP.",
+    )
+    parser.add_argument(
         "--render-mp3",
         action="store_true",
         help="Render the performance MIDI with FluidSynth and FFmpeg. Requires --performance.",
@@ -290,6 +296,10 @@ def main() -> None:
         help="Skip the melodia trick.",
     )
     args = parser.parse_args()
+    if args.performance_package:
+        args.performance = True
+        if args.model_serialization is None and args.model_path is None and ONNX_PRESENT:
+            args.model_serialization = "onnx"
     if args.render_mp3 and not args.performance:
         parser.error("--render-mp3 requires --performance")
     if args.performance and not args.stems_dir:
@@ -346,7 +356,7 @@ def main() -> None:
     if args.model_serialization:
         model = Model(build_icassp_2022_model_path(FilenameSuffix[args.model_serialization]))
     else:
-        model = Model(args.model_path)
+        model = Model(args.model_path or ICASSP_2022_MODEL_PATH)
 
     try:
         if args.separate_stems or args.stems_dir:
@@ -384,6 +394,7 @@ def main() -> None:
                 save_effect_samples=args.save_effect_samples,
                 performance=args.performance,
                 render_mp3=args.render_mp3,
+                performance_package=args.performance_package,
             )
         else:
             predict_and_save(

@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, replace
 import json
 import os
 import pathlib
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import librosa
 import numpy as np
@@ -497,6 +497,7 @@ def predict_multitrack(
     refine_rhythm: bool = False,
     refine_picking: bool = False,
     performance: bool = False,
+    on_first_pass: Optional[Callable[[pretty_midi.PrettyMIDI], None]] = None,
 ) -> Tuple[Dict[str, StemTranscriptionResult], pretty_midi.PrettyMIDI]:
     """Separate an audio mix into stems and transcribe them into a multi-track MIDI.
 
@@ -525,6 +526,8 @@ def predict_multitrack(
         refine_picking: Recover locally supported missing attacks in repeated guitar runs.
         performance: Use six stems by default, refine rhythm and riffs, and arrange measured
             glides, bass, percussion and transitions for high-resolution General MIDI playback.
+        on_first_pass: In performance mode, receive a snapshot before melodic arrangement
+            with the same refined bass and drums as the final mix.
 
     Returns:
         Tuple of ``(results_by_stem, merged_multitrack_midi)``. Detected sounds are included under their label.
@@ -761,6 +764,15 @@ def predict_multitrack(
             resolved_tempo,
             protected,
         )
+        if on_first_pass is not None:
+            from copy import deepcopy
+
+            # Both renders share one inference, tempo, rhythm section and sound detections.
+            first = [
+                replace(part, instrument=changes[name]) if name in ("bass", "drums") and name in changes else part
+                for name, part in results.items()
+            ]
+            on_first_pass(deepcopy(merge_stem_instruments(first, resolved_tempo, resolution=resolution)))
         for name, part in changes.items():
             played_notes = performance_events(part)
             result = results.get(name, StemTranscriptionResult(name, part, [], tonality=tonality))
@@ -777,6 +789,31 @@ def predict_multitrack(
             print(f"Performance: {part.name} ({len(played_notes)} notes)")
     merged_midi = merge_stem_instruments(list(results.values()), midi_tempo=resolved_tempo, resolution=resolution)
     return results, merged_midi
+
+
+def _riff_report(results: Mapping[str, StemTranscriptionResult], midi: pretty_midi.PrettyMIDI) -> Dict[str, Any]:
+    groups = [asdict(group) for result in results.values() for group in result.riffs]
+    report: Dict[str, Any] = dict(riffs=groups, bpm=float(midi.get_tempo_changes()[1][0]))
+    piano = results.get("piano")
+    if piano is not None and piano.piano_loop is not None:
+        report["piano_loop"] = asdict(piano.piano_loop)
+    tuning = next((r.tonality for r in results.values() if r.tonality), None)
+    if tuning:
+        report.update(key=tuning.key, tuning_cents=tuning.tuning_cents)
+    return report
+
+
+def _detected_sounds(results: Mapping[str, StemTranscriptionResult], labels: Sequence[str]) -> List[SoundEvent]:
+    detected = [
+        SoundEvent(c.start, c.end, c.label, c.confidence) for result in results.values() for c in result.effect_clips
+    ]
+    detected.extend(
+        SoundEvent(start, end, label, confidence)
+        for label in labels
+        if label not in ISOLATED_CLASSES
+        for start, end, _, confidence, _ in results[label].note_events
+    )
+    return sorted(detected)
 
 
 def predict_multitrack_and_save(
@@ -809,9 +846,15 @@ def predict_multitrack_and_save(
     save_effect_samples: bool = False,
     performance: bool = False,
     render_mp3: bool = False,
+    performance_package: bool = False,
 ) -> None:
-    """Run multi-track stem transcription for each input audio file and save outputs."""
+    """Save transcriptions. performance_package bundles an A/B review and implies performance and MP3."""
     out_dir = pathlib.Path(output_directory)
+    if performance_package:
+        from basic_pitch.performance_package import check_destinations, save_package
+
+        performance = render_mp3 = True
+        check_destinations(audio_path_list, out_dir, overwrite)
     if render_mp3 and not performance:
         raise ValueError("MP3 playback requires performance mode")
     if performance and (sonify_midi or render_mp3):
@@ -829,13 +872,14 @@ def predict_multitrack_and_save(
         basename, _ = os.path.splitext(os.path.basename(str(audio_path)))
         review_path = out_dir / f"{basename}_riffs.json"
         mp3_path = out_dir / f"{basename}_basic_pitch.mp3" if render_mp3 else None
-        if mp3_path is not None and mp3_path.exists() and not overwrite:
+        if not performance_package and mp3_path is not None and mp3_path.exists() and not overwrite:
             raise FileExistsError(f"Performance preview already exists: {mp3_path}")
         sample_dir = out_dir / f"{basename}_effects"
         if save_effect_samples and sample_dir.exists():
             raise FileExistsError(f"Effect bank already exists: {sample_dir}")
-        if (review_riffs or refine_riffs) and review_path.exists() and not overwrite:
+        if not performance_package and (review_riffs or refine_riffs) and review_path.exists() and not overwrite:
             raise IOError(f"  🚨 {review_path} already exists and would be overwritten.")
+        first_pass: List[pretty_midi.PrettyMIDI] = []
         stem_results, merged_midi = predict_multitrack(
             pathlib.Path(audio_path),
             model_or_model_path=model,
@@ -858,9 +902,10 @@ def predict_multitrack_and_save(
             refine_rhythm=refine_rhythm,
             refine_picking=refine_picking,
             performance=performance,
+            on_first_pass=first_pass.append if performance_package else None,
         )
 
-        if save_midi:
+        if save_midi and not performance_package:
             midi_path = build_output_path(audio_path, out_dir, OutputExtensions.MIDI, overwrite=overwrite)
             try:
                 merged_midi.write(str(midi_path))
@@ -875,17 +920,25 @@ def predict_multitrack_and_save(
                 export_effect_samples(sample_dir, clips, float(merged_midi.get_tempo_changes()[1][0]))
                 print(f"Saved {len(clips)} effect samples to {sample_dir}")
 
+        if performance_package:
+            save_package(
+                pathlib.Path(audio_path),
+                out_dir,
+                first_pass[0],
+                merged_midi,
+                stem_results,
+                _riff_report(stem_results, merged_midi),
+                sonification_samplerate,
+                sonify_midi,
+                overwrite,
+                _detected_sounds(stem_results, sound_labels) if sound_labels else None,
+            )
+            continue
+
         if review_riffs or refine_riffs:
-            groups = [asdict(group) for result in stem_results.values() for group in result.riffs]
-            tuning = next((r.tonality for r in stem_results.values() if r.tonality), None)
-            review = dict(riffs=groups, bpm=float(merged_midi.get_tempo_changes()[1][0]))
-            piano = stem_results.get("piano")
-            if piano is not None and piano.piano_loop is not None:
-                review["piano_loop"] = asdict(piano.piano_loop)
-            if tuning:
-                review.update(key=tuning.key, tuning_cents=tuning.tuning_cents)
+            review = _riff_report(stem_results, merged_midi)
             review_path.write_text(json.dumps(review, indent=2) + "\n", encoding="utf-8")
-            print(f"Saved {len(groups)} repeated phrases to {review_path}")
+            print(f"Saved {len(review['riffs'])} repeated phrases to {review_path}")
 
         if save_stem_midis:
             _, tempi = merged_midi.get_tempo_changes()
@@ -939,16 +992,5 @@ def predict_multitrack_and_save(
                 sound_events_path = out_dir / f"{basename}_sound_events.csv"
                 if sound_events_path.exists() and not overwrite:
                     raise IOError(f"  🚨 {sound_events_path} already exists and would be overwritten.")
-                detected = [
-                    SoundEvent(c.start, c.end, c.label, c.confidence)
-                    for result in stem_results.values()
-                    for c in result.effect_clips
-                ]
-                detected.extend(
-                    SoundEvent(start, end, label, confidence)
-                    for label in sound_labels
-                    if label not in ISOLATED_CLASSES
-                    for start, end, _, confidence, _ in stem_results[label].note_events
-                )
-                save_sound_events(sorted(detected), sound_events_path)
+                save_sound_events(_detected_sounds(stem_results, sound_labels), sound_events_path)
                 file_saved_confirmation(OutputExtensions.NOTE_EVENTS.name, sound_events_path)

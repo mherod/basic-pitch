@@ -69,6 +69,42 @@ To use only the single-track post-processing improvements without installing Dem
 pip install -e ".[onnx]"
 ```
 
+### Make a performance and compare it with the first pass
+
+Install this fork with `[multitrack]` and put FluidSynth and FFmpeg on your PATH. Run
+
+```bash
+mkdir -p out
+basic-pitch --performance-package out song.webm
+```
+
+Open `out/song_basic_pitch/index.html` in a browser. Switch between A and B at the
+same point in the song, or jump to one of up to five passages where the notes,
+instrument or controllers changed. Both versions use the same separation, tuning,
+tempo, bass and drums. A plays the melodic transcription after riff and attack
+checks. B adds the expressive arrangement. If the two versions match, the page
+indicates this and offers a single example.
+
+The same folder contains
+
+- `performance.mid`, `performance.mp3` and individual MIDI files in `parts/`
+- `before.mid`, `before.mp3` and `comparison.mp3`, which plays each excerpt A then B
+- `performance.csv` with the played notes, `riffs.json` with repeated phrases and
+  `review.json` with cue times, track changes, short high notes and overlaps
+- `package.zip` with the offline player, MIDI, renders and reports. Extract the
+  whole archive before opening the page.
+- `source.mp3`, a local copy of the recording kept outside the ZIP. Existing
+  MP3s are copied unchanged. For other formats the encoder leaves 3 dB of
+  headroom. The player and both renders use only the transcribed MIDI.
+
+The command prefers the bundled ONNX model when available. You can override it
+with `--model-path` or `--model-serialization`. Use `--stems-dir` to reuse stems,
+`--sonify-midi` to include a WAV, or `--overwrite` to refresh an existing package.
+In Python, pass `performance_package=True` to `predict_multitrack_and_save`. For a
+custom comparison, `predict_multitrack(..., performance=True, on_first_pass=callback)`
+passes an independent PrettyMIDI snapshot to your callback before returning the
+final arrangement.
+
 ### Render a General MIDI performance
 
 Install this fork with the `[multitrack]` extra. To transcribe a mix and hear the exported
@@ -114,6 +150,11 @@ gentle tuning, repeated phrase checks, reattack, picking and rhythm refinement. 
   It also follows pitch bends in repeated vocal samples. If several isolated
   swells share one harmonic series, it moves them to a separate track and
   uses CC74 to follow the changing brightness.
+- When an exposed, reed-like melody recurs later, the fork checks the recording
+  for each note and follows the lead's pitch and expression on an alto sax track.
+  It also checks for high overtones leaking into the guitar stem. On bass parts
+  with frequent octave jumps, it checks the low fundamental and joins fragments
+  only where the audio continues across the split.
 - MIDI uses 960 ticks per quarter note. Lead and effect tracks specify a ±12 semitone wheel
   using MIDI RPN 0. If your DAW ignores those messages, set those tracks to ±12 manually.
   Repeated vocal sweeps also use ±12. The sub-bass and resonant swells use ±2.
