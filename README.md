@@ -69,6 +69,54 @@ To use only the single-track post-processing improvements without installing Dem
 pip install -e ".[onnx]"
 ```
 
+### Render a General MIDI performance
+
+Install this fork with the `[multitrack]` extra. To transcribe a mix and hear the exported
+MIDI, install FluidSynth and FFmpeg on your PATH, then run
+
+```bash
+mkdir -p out
+basic-pitch --model-serialization onnx --performance --render-mp3 out song.webm
+```
+
+Open `out/song_basic_pitch.mid` in a DAW or play `out/song_basic_pitch.mp3`. The preview uses
+the TimGM6mb soundfont bundled with pretty_midi. FluidSynth plays the exported notes,
+drums, pitch wheels and expression controls, including a short release tail. No recording
+samples are mixed into the preview. Omit `--render-mp3` for MIDI alone. Use `--sonify-midi`
+for a stereo WAV, either alone or together with MP3. WebM decoding also needs FFmpeg.
+
+The `--performance` option runs six-stem Demucs separation with random time shifts disabled.
+Use `--demucs-model` to change the model or `--stems-dir` to reuse separated WAVs. It includes
+gentle tuning, repeated phrase checks, reattack, picking and rhythm refinement. Explicit
+`--midi-tempo` overrides tempo estimation. Set `--tune-strength 0` to disable tuning.
+
+- When the percussion supports a stable grid, the fork refines the tempo and checks for
+  duplicate drum labels, delayed kick attacks and fast snare builds.
+- Repeated smooth pitch sweeps in the vocal stem can become a separate synth lead.
+  The fork uses the measured pitch curve and the gaps between attacks. Where deep bass
+  dominates, the isolated bass envelope controls note starts and releases.
+- Changes in the noise spectrum and the rate of repeated pulses can produce separate
+  effects tracks. Instrument choices are estimates. Check these tracks by ear.
+- MIDI uses 960 ticks per quarter note. Lead and effect tracks specify a ±12 semitone wheel
+  using MIDI RPN 0. If your DAW ignores those messages, set those tracks to ±12 manually.
+  The sub-bass uses ±2.
+
+Add `--save-stem-midis --save-note-events --review-riffs` for individual parts, note events
+and a phrase review of the arrangement. Telephone, whinny and airhorn detection still use
+the separate `--detect-sound` options below. Existing CLI modes keep their original defaults.
+
+The same arrangement is available from Python.
+
+```python
+from basic_pitch.stems import predict_multitrack
+from basic_pitch.performance_render import render_performance
+from pathlib import Path
+
+parts, midi = predict_multitrack("song.webm", performance=True)
+midi.write("song.mid")
+render_performance(midi, 44100, mp3=Path("song.mp3"))
+```
+
 ### Multi-Track CLI Quickstart (Fork)
 
 Separate a full mix into stems and write a Format 1 multi-track MIDI (with auto-detected tempo and GM drum track):

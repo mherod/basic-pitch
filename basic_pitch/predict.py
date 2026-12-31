@@ -198,6 +198,16 @@ def main() -> None:
         help="Pitch bend wheel range in semitones (default 2; emits RPN 0,0 sensitivity when != 2).",
     )
     parser.add_argument(
+        "--performance",
+        action="store_true",
+        help="Separate six stems or reuse --stems-dir, refine timing, and shape a General MIDI performance.",
+    )
+    parser.add_argument(
+        "--render-mp3",
+        action="store_true",
+        help="Render the performance MIDI with FluidSynth and FFmpeg. Requires --performance.",
+    )
+    parser.add_argument(
         "--separate-stems",
         default=False,
         action="store_true",
@@ -206,8 +216,8 @@ def main() -> None:
     parser.add_argument(
         "--demucs-model",
         type=str,
-        default="htdemucs",
-        help="Demucs model used with --separate-stems (default: htdemucs).",
+        default=None,
+        help="Demucs model (htdemucs by default, htdemucs_6s with --performance).",
     )
     parser.add_argument(
         "--demucs-device",
@@ -280,6 +290,10 @@ def main() -> None:
         help="Skip the melodia trick.",
     )
     args = parser.parse_args()
+    if args.render_mp3 and not args.performance:
+        parser.error("--render-mp3 requires --performance")
+    if args.performance and not args.stems_dir:
+        args.separate_stems = True
     if args.refine_reattacks and not (args.separate_stems or args.stems_dir):
         parser.error("--refine-reattacks requires --separate-stems or --stems-dir")
     if args.no_stem_floor or args.stem_floor_db is not None:
@@ -303,7 +317,9 @@ def main() -> None:
         parser.error("--auto-tune requires --separate-stems or --stems-dir")
     if args.tune_strength is not None and not 0 <= args.tune_strength <= 1:
         parser.error("--tune-strength must be between 0 and 1")
-    strength = args.tune_strength if args.tune_strength is not None else (0.45 if args.auto_tune else 0.0)
+    strength = (
+        args.tune_strength if args.tune_strength is not None else (0.45 if args.auto_tune or args.performance else 0.0)
+    )
 
     print("")
     print("✨✨✨✨✨✨✨✨✨")
@@ -366,6 +382,8 @@ def main() -> None:
                 refine_rhythm=args.refine_rhythm,
                 refine_picking=args.refine_picking,
                 save_effect_samples=args.save_effect_samples,
+                performance=args.performance,
+                render_mp3=args.render_mp3,
             )
         else:
             predict_and_save(
@@ -397,8 +415,12 @@ def main() -> None:
             )
         print("\n✨ Done ✨\n")
     except IOError as ioe:
+        if args.performance:
+            parser.error(str(ioe))
         print(ioe)
     except Exception as e:
+        if args.performance:
+            parser.error(str(e))
         print("🚨 Something went wrong 😔 - see the traceback below for details.")
         print("")
         print(e)

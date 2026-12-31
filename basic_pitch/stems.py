@@ -218,6 +218,7 @@ def separate_stems(
     demucs_model_name: str = DEFAULT_DEMUCS_MODEL,
     device: str = "auto",
     save_stems_dir: Optional[Union[pathlib.Path, str]] = None,
+    shifts: int = 1,
 ) -> Tuple[Dict[str, npt.NDArray[np.float32]], int]:
     """Separate an audio file into mono stem waveforms using Demucs.
 
@@ -226,6 +227,7 @@ def separate_stems(
         demucs_model_name: Pretrained Demucs model identifier (e.g. ``htdemucs``, ``htdemucs_6s``).
         device: Torch device (``auto``, ``mps``, ``cuda``, or ``cpu``).
         save_stems_dir: Optional directory where stereo stem WAVs will be saved.
+        shifts: Number of random time shifts to average. Zero disables random offsets.
 
     Returns:
         Tuple of ``(stems_mono_dict, sample_rate)`` where each value is a 1-D float32 numpy array.
@@ -267,6 +269,7 @@ def separate_stems(
             normalized.unsqueeze(0),
             device=resolved_device,
             split=True,
+            shifts=shifts,
             overlap=0.25,
             progress=True,
         )[0]
@@ -328,9 +331,10 @@ def merge_stem_instruments(
     stem_results: Sequence[StemTranscriptionResult],
     midi_tempo: float,
     include_empty: bool = False,
+    resolution: int = 220,
 ) -> pretty_midi.PrettyMIDI:
     """Combine per-stem PrettyMIDI instruments into a single multi-track Format 1 MIDI."""
-    merged = pretty_midi.PrettyMIDI(initial_tempo=midi_tempo)
+    merged = pretty_midi.PrettyMIDI(initial_tempo=midi_tempo, resolution=resolution)
     order_index = {name: i for i, name in enumerate(STEM_TRACK_ORDER)}
     ordered = sorted(stem_results, key=lambda r: (order_index.get(r.stem_name, 99), r.stem_name))
     for result in ordered:
@@ -472,7 +476,7 @@ def _review_piano(
 def predict_multitrack(
     audio_path: Union[pathlib.Path, str],
     model_or_model_path: Union[Model, pathlib.Path, str] = ICASSP_2022_MODEL_PATH,
-    demucs_model: str = DEFAULT_DEMUCS_MODEL,
+    demucs_model: Optional[str] = None,
     demucs_device: str = "auto",
     stems_dir: Optional[Union[pathlib.Path, str]] = None,
     save_stems_dir: Optional[Union[pathlib.Path, str]] = None,
@@ -485,13 +489,14 @@ def predict_multitrack(
     pitch_bend_range_semitones: int = 2,
     sound_labels: Sequence[str] = (),
     sound_event_model: Optional[SoundEventModel] = None,
-    auto_tune_strength: float = 0.0,
+    auto_tune_strength: Optional[float] = None,
     review_riffs: bool = False,
     refine_riffs: bool = False,
     stem_floor_db: Optional[float] = DEFAULT_STEM_FLOOR_DB,
     refine_reattacks: bool = False,
     refine_rhythm: bool = False,
     refine_picking: bool = False,
+    performance: bool = False,
 ) -> Tuple[Dict[str, StemTranscriptionResult], pretty_midi.PrettyMIDI]:
     """Separate an audio mix into stems and transcribe them into a multi-track MIDI.
 
@@ -518,12 +523,18 @@ def predict_multitrack(
         refine_reattacks: Join false retriggers inside a measured pulse on polyphonic stems.
         refine_rhythm: Check automatic tempo and merge duplicate labels on recurring composite drum hits.
         refine_picking: Recover locally supported missing attacks in repeated guitar runs.
+        performance: Use six stems by default, refine rhythm and riffs, and arrange measured
+            glides, bass, percussion and transitions for high-resolution General MIDI playback.
 
     Returns:
         Tuple of ``(results_by_stem, merged_multitrack_midi)``. Detected sounds are included under their label.
     """
     if stem_floor_db is not None and (not np.isfinite(stem_floor_db) or stem_floor_db > 0):
         raise ValueError("Stem floor must be a finite, non-positive dB value")
+    if auto_tune_strength is None:
+        auto_tune_strength = 0.45 if performance else 0.0
+    if performance:
+        refine_riffs = refine_reattacks = refine_rhythm = refine_picking = True
     if not 0 <= auto_tune_strength <= 1:
         raise ValueError("Tuning strength must be between 0 and 1")
     model = model_or_model_path if isinstance(model_or_model_path, Model) else Model(model_or_model_path)
@@ -559,9 +570,10 @@ def predict_multitrack(
     else:
         stems_audio, stems_sr = separate_stems(
             audio_path,
-            demucs_model_name=demucs_model,
+            demucs_model_name=demucs_model or ("htdemucs_6s" if performance else DEFAULT_DEMUCS_MODEL),
             device=demucs_device,
             save_stems_dir=save_stems_dir,
+            shifts=0 if performance else 1,
         )
 
     if detect_tempo:
@@ -569,6 +581,10 @@ def predict_multitrack(
             resolved_tempo = check_drum_tempo(stems_audio["drums"], stems_sr, resolved_tempo)
         if refine_rhythm and "drums" in stems_audio:
             resolved_tempo = resolve_subdivision(stems_audio["drums"], stems_sr, resolved_tempo)
+        if performance and "drums" in stems_audio:
+            from basic_pitch.performance_drums import refine_tempo
+
+            resolved_tempo = refine_tempo(stems_audio["drums"], stems_sr, resolved_tempo)
         print(f"Detected tempo: {resolved_tempo:.1f} BPM")
 
     if set(sound_labels).intersection(stems_audio):
@@ -727,7 +743,36 @@ def predict_multitrack(
             ).instruments[0]
     if refine_picking and "guitar" in results and not profiles["guitar"].monophonic:
         _restore_picking(results, stems_audio, stems_sr, resolved_tempo, profiles["guitar"])
-    merged_midi = merge_stem_instruments(list(results.values()), midi_tempo=resolved_tempo)
+    resolution = 220
+    if performance:
+        from basic_pitch.performance import RESOLUTION, arrange, performance_events
+
+        resolution = RESOLUTION
+        protected = {clip.stem for clip in clips}
+        if sound_events:
+            protected.add(SOUND_STEM)
+        changes = arrange(
+            {name: result.instrument for name, result in results.items()},
+            stems_audio,
+            stems_sr,
+            resolved_tempo,
+            protected,
+        )
+        for name, part in changes.items():
+            played_notes = performance_events(part)
+            result = results.get(name, StemTranscriptionResult(name, part, [], tonality=tonality))
+            # An earlier review described the split notes and their old track name.
+            # Reanalyse the played gestures without applying a second pitch correction.
+            if not part.is_drum:
+                _, result.riffs = review_repeats(
+                    played_notes,
+                    find_riffs(played_notes, resolved_tempo),
+                    part.name,
+                    name in ("lead", "bass", "vocals"),
+                )
+            results[name] = replace(result, instrument=part, note_events=played_notes)
+            print(f"Performance: {part.name} ({len(played_notes)} notes)")
+    merged_midi = merge_stem_instruments(list(results.values()), midi_tempo=resolved_tempo, resolution=resolution)
     return results, merged_midi
 
 
@@ -738,7 +783,7 @@ def predict_multitrack_and_save(
     sonify_midi: bool,
     save_notes: bool,
     model_or_model_path: Union[Model, str, pathlib.Path],
-    demucs_model: str = DEFAULT_DEMUCS_MODEL,
+    demucs_model: Optional[str] = None,
     demucs_device: str = "auto",
     stems_dir: Optional[Union[pathlib.Path, str]] = None,
     save_stems: bool = False,
@@ -751,7 +796,7 @@ def predict_multitrack_and_save(
     pitch_bend_range_semitones: int = 2,
     overwrite: bool = False,
     sound_labels: Sequence[str] = (),
-    auto_tune_strength: float = 0.0,
+    auto_tune_strength: Optional[float] = None,
     review_riffs: bool = False,
     refine_riffs: bool = False,
     stem_floor_db: Optional[float] = DEFAULT_STEM_FLOOR_DB,
@@ -759,9 +804,17 @@ def predict_multitrack_and_save(
     refine_rhythm: bool = False,
     refine_picking: bool = False,
     save_effect_samples: bool = False,
+    performance: bool = False,
+    render_mp3: bool = False,
 ) -> None:
     """Run multi-track stem transcription for each input audio file and save outputs."""
     out_dir = pathlib.Path(output_directory)
+    if render_mp3 and not performance:
+        raise ValueError("MP3 playback requires performance mode")
+    if performance and (sonify_midi or render_mp3):
+        from basic_pitch.performance_render import check_renderer, render_performance
+
+        check_renderer(render_mp3)
     sound_labels = tuple(dict.fromkeys(sound_labels))
     if save_effect_samples and not set(sound_labels).intersection(ISOLATED_CLASSES):
         raise ValueError("Sample export requires telephone or whinny detection")
@@ -772,6 +825,9 @@ def predict_multitrack_and_save(
         print("")
         basename, _ = os.path.splitext(os.path.basename(str(audio_path)))
         review_path = out_dir / f"{basename}_riffs.json"
+        mp3_path = out_dir / f"{basename}_basic_pitch.mp3" if render_mp3 else None
+        if mp3_path is not None and mp3_path.exists() and not overwrite:
+            raise FileExistsError(f"Performance preview already exists: {mp3_path}")
         sample_dir = out_dir / f"{basename}_effects"
         if save_effect_samples and sample_dir.exists():
             raise FileExistsError(f"Effect bank already exists: {sample_dir}")
@@ -798,6 +854,7 @@ def predict_multitrack_and_save(
             refine_reattacks=refine_reattacks,
             refine_rhythm=refine_rhythm,
             refine_picking=refine_picking,
+            performance=performance,
         )
 
         if save_midi:
@@ -836,12 +893,22 @@ def predict_multitrack_and_save(
                 stem_midi_path = out_dir / f"{basename}_{stem_name}_basic_pitch.mid"
                 if stem_midi_path.exists() and not overwrite:
                     raise IOError(f"  🚨 {stem_midi_path} already exists and would be overwritten.")
-                single_midi = pretty_midi.PrettyMIDI(initial_tempo=resolved_tempo)
+                single_midi = pretty_midi.PrettyMIDI(initial_tempo=resolved_tempo, resolution=merged_midi.resolution)
                 single_midi.instruments.append(result.instrument)
                 single_midi.write(str(stem_midi_path))
                 file_saved_confirmation(OutputExtensions.MIDI.name, stem_midi_path)
 
-        if sonify_midi:
+        if performance and (sonify_midi or render_mp3):
+            wav_path = (
+                build_output_path(audio_path, out_dir, OutputExtensions.MIDI_SONIFICATION, overwrite=overwrite)
+                if sonify_midi
+                else None
+            )
+            render_performance(merged_midi, sonification_samplerate, wav=wav_path, mp3=mp3_path)
+            for path in (wav_path, mp3_path):
+                if path is not None:
+                    file_saved_confirmation(OutputExtensions.MIDI_SONIFICATION.name, path)
+        elif sonify_midi:
             midi_sonify_path = build_output_path(
                 audio_path, out_dir, OutputExtensions.MIDI_SONIFICATION, overwrite=overwrite
             )
