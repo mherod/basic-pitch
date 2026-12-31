@@ -102,6 +102,10 @@ The same folder contains
 The command prefers the bundled ONNX model when available. You can override it
 with `--model-path` or `--model-serialization`. Use `--stems-dir` to reuse stems,
 `--sonify-midi` to include a WAV, or `--overwrite` to refresh an existing package.
+A refresh removes files from the previous run that the new one no longer creates,
+such as the MIDI for a track that has gone. It keeps files you added and any of
+those old files you have edited.
+
 In Python, pass `performance_package=True` to `predict_multitrack_and_save`. For a
 custom comparison, `predict_multitrack(..., performance=True, on_first_pass=callback)`
 passes an independent PrettyMIDI snapshot to your callback before returning the

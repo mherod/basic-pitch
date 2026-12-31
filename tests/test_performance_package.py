@@ -11,7 +11,7 @@ import pretty_midi
 import pytest
 
 from basic_pitch.inference import Model
-from basic_pitch.performance_package import check_destinations
+from basic_pitch.performance_package import _publish, check_destinations
 from basic_pitch.predict import main
 from basic_pitch.stems import predict_multitrack
 
@@ -137,6 +137,36 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
     assert exc.value.code == 2 and pipeline.compare.call_count == 2
     assert (target / "comparison.mp3").read_bytes() == b"pairs"
     assert not list(tmp_path.glob(".basic-pitch-*"))
+
+
+def test_refresh_removes_only_its_own_obsolete_files(tmp_path: Path) -> None:
+    stage, target = tmp_path / "stage", tmp_path / "song_basic_pitch"
+    outside = tmp_path / "outside.mid"
+    outside.write_bytes(b"first")
+    for folder in (stage, target):
+        (folder / "parts").mkdir(parents=True)
+    generated = ["performance.wav", "parts/bass.mid", "parts/reed.mid", "parts/edited.mid"]
+    with ZipFile(target / "package.zip", "x") as archive:
+        for name in generated:
+            (target / name).write_bytes(b"first")
+            archive.writestr(name, b"first")
+        archive.writestr("../outside.mid", b"first")
+    (target / "parts" / "edited.mid").write_bytes(b"mixed")
+    (target / "parts" / "mine.mid").write_bytes(b"first")
+    (stage / "parts" / "bass.mid").write_bytes(b"second")
+    with ZipFile(stage / "package.zip", "x") as archive:
+        archive.write(stage / "parts" / "bass.mid", "parts/bass.mid")
+    _publish(stage, target, True)
+    assert sorted(file.name for file in (target / "parts").iterdir()) == ["bass.mid", "edited.mid", "mine.mid"]
+    assert (target / "parts" / "bass.mid").read_bytes() == b"second"
+    assert not (target / "performance.wav").exists()
+    assert outside.exists()
+
+    # Without a readable record of the previous run, keep everything.
+    (target / "package.zip").write_bytes(b"damaged")
+    (stage / "performance.mid").write_bytes(b"third")
+    _publish(stage, target, True)
+    assert len(list((target / "parts").iterdir())) == 3 and (target / "performance.mid").exists()
 
 
 def test_collisions_and_inputs_inside_destination(tmp_path: Path) -> None:

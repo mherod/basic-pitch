@@ -1,10 +1,10 @@
 """Export one portable listening session from a single performance transcription."""
 
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple, Union
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import numpy as np
 import pretty_midi
@@ -39,6 +39,25 @@ def check_destinations(sources: Sequence[Union[Path, str]], output: Path, overwr
             raise ValueError(f"An input is inside the output package: {target}")
 
 
+def _obsolete(stage: Path, target: Path) -> List[Path]:
+    """List files the previous run archived and this run no longer creates. Leave out any edited since."""
+    obsolete: List[Path] = []
+    try:
+        with ZipFile(target / "package.zip") as archive:
+            for entry in archive.infolist():
+                file = target / entry.filename
+                if PurePosixPath(entry.filename).parent not in (PurePosixPath("."), PurePosixPath("parts")):
+                    continue
+                if (stage / entry.filename).exists() or file.is_symlink() or file.parent.is_symlink():
+                    continue
+                if file.is_file() and file.stat().st_size == entry.file_size:
+                    if file.read_bytes() == archive.read(entry):
+                        obsolete.append(file)
+    except (BadZipFile, OSError):
+        return []  # Without a readable archive, no file is known to be ours.
+    return obsolete
+
+
 def _publish(stage: Path, target: Path, overwrite: bool) -> None:
     """Publish only after both renders and the archive succeed. Preserve unrelated files on refresh."""
     if not target.exists():
@@ -51,10 +70,14 @@ def _publish(stage: Path, target: Path, overwrite: bool) -> None:
         dest = target / file.relative_to(stage)
         if dest.parent.is_symlink() or (dest.parent.exists() and not dest.parent.is_dir()) or dest.is_dir():
             raise FileExistsError(f"Cannot write performance output: {dest}")
+    obsolete = _obsolete(stage, target)
     for file in files:
         dest = target / file.relative_to(stage)
         dest.parent.mkdir(exist_ok=True)
         file.replace(dest)
+    for file in obsolete:
+        file.unlink()
+        print(f"Removed {file}, which the new arrangement no longer includes")
 
 
 def save_package(
