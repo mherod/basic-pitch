@@ -19,6 +19,7 @@ from basic_pitch import performance_evaluation as ev
 from basic_pitch.drum_fills import match_fills
 from basic_pitch.performance_attacks import Attack, add_attacks, recover_attacks, restore_pool
 from basic_pitch.performance_hits import RATE, _distance, compare_hits
+from basic_pitch.performance_pulses import join_swells
 from basic_pitch.performance_sounds import MixCheck, _average, _harm, _own_tracks, swap_tracks
 from basic_pitch.performance_stems import StemReference, play_stem, resample
 from basic_pitch.performance_strikes import (
@@ -26,12 +27,19 @@ from basic_pitch.performance_strikes import (
     find_attacks,
     match_strikes,
     scale_strikes,
+    settle_kicks,
     split_strikes,
     tally,
 )
 
 _MIX = ("timing", "pitch", "coverage")
-_LABELS = {"timing": "attack match", "pitch": "pitch match", "coverage": "sound coverage", "hits": "hit match"}
+_LABELS = {
+    "timing": "attack match",
+    "pitch": "pitch match",
+    "coverage": "sound coverage",
+    "loud": "coverage of loud passages",
+    "hits": "hit match",
+}
 
 _Scores = Dict[str, Optional[float]]
 
@@ -63,11 +71,19 @@ def _differ(a: np.ndarray, b: np.ndarray, blocks: int) -> np.ndarray:
 def _verdict(old: _Scores, new: _Scores, whole: bool) -> Optional[str]:
     """Say why a version is no better alone, or return None. A short passage needs a larger gain."""
     gain, loss = (0.002, 0.01) if whole else (0.01, 0.02)
-    for key, value in old.items():
-        # The level and tone of each hit also depend on a kit that is chosen later.
-        if value is not None and (new[key] or 0.0) < value - (2 * loss if key == "hits" else loss):
+    lost = {key for key, value in old.items() if value is not None and (new[key] or 0.0) < value - loss}
+    # A stray note that filled a dip or a tail adds coverage. Losing it is no harm while the
+    # louder parts of the stem are still played.
+    if "coverage" in lost and "loud" not in lost:
+        lost.remove("coverage")
+    # The level and tone of each hit also depend on the kit, so allow them a little more.
+    if "hits" in lost and (new["hits"] or 0.0) >= (old["hits"] or 0.0) - 2 * loss:
+        lost.remove("hits")
+    for key in old:
+        if key in lost:
             return f"Lower {_LABELS[key]} against its stem"
-    if _average(list(new.values())) < _average(list(old.values())) + gain:
+    means = [_average([value for key, value in scores.items() if key != "loud"]) for scores in (old, new)]
+    if means[1] < means[0] + gain:
         return "No clear gain against its stem"
     return None
 
@@ -104,6 +120,8 @@ class _Solo:
     def _measure(self, wave: np.ndarray, blocks: np.ndarray) -> _Scores:
         played = ev._features(resample(wave, RATE, ev._RATE), len(self.ref.active))
         scores = _score(self.ref, played, blocks)
+        loud = _crop(self.ref, blocks).prominent
+        scores["loud"] = round(float(_crop(played, blocks).active[loud].mean()), 4) if loud.any() else None
         if self.wide is None:
             return scores
         del scores["pitch"]
@@ -199,6 +217,19 @@ def _recover(trials: Trials, references: Sequence[StemReference]) -> List[StemRe
     return references
 
 
+def _join_pulses(trials: Trials, references: Sequence[StemReference]) -> None:
+    """Join the pieces of each bass swell that a decoder split."""
+    item = next((r for r in references if r.stem == "bass"), None)
+    tracks = [track for track in _own_tracks(item, trials.midi) if not track.is_drum]
+    if item is None or not tracks:
+        return
+    solo = _Solo(tuple(track.name for track in tracks), ev._features(resample(item.samples, item.rate, ev._RATE)))
+    for track in tracks:
+        new = join_swells(track, item.samples, item.rate)
+        if new is not track:
+            trials.attempt("Joined pulses", solo, new, {"joined": len(track.notes) - len(new.notes)})
+
+
 def _settle_drums(trials: Trials, references: Sequence[StemReference]) -> None:
     """Correct the times, labels, fills and levels of the drum hits, one kind of change at a time."""
     item = next((r for r in references if r.stem == "drums"), None)
@@ -210,6 +241,7 @@ def _settle_drums(trials: Trials, references: Sequence[StemReference]) -> None:
     ref = ev._features(resample(item.samples, item.rate, ev._RATE))
     solo = _Solo((part.name,), ref, wide, find_attacks(wide))
     edits: Sequence[Tuple[str, Callable[[Track], Track]]] = (
+        ("Struck kicks", lambda track: settle_kicks(track, wide)),
         ("Hats under kicks", lambda track: split_strikes(track, wide)),
         ("Hit times", lambda track: align_strikes(track, wide, play_stem(trials.midi, [track], len(ref.active)))),
         ("Matching hits", lambda track: match_strikes(track, wide)),
@@ -226,8 +258,12 @@ def _settle_drums(trials: Trials, references: Sequence[StemReference]) -> None:
 def try_edits(
     midi: Midi, references: Sequence[StemReference], check: MixCheck
 ) -> Tuple[Midi, List[StemReference], List[Dict[str, Any]]]:
-    """Recover lost attacks and settle the drum hits. Return the performance, its stems and a report."""
+    """Join split bass notes, recover lost attacks and settle the drum hits.
+
+    Return the performance, its stems and a report of every edit.
+    """
     trials = Trials(midi, check)
+    _join_pulses(trials, references)
     references = _recover(trials, references)
     _settle_drums(trials, references)
     return trials.midi, references, trials.report

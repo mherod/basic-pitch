@@ -13,6 +13,7 @@ from basic_pitch.performance_strikes import (
     find_attacks,
     match_strikes,
     scale_strikes,
+    settle_kicks,
     split_strikes,
     tally,
 )
@@ -58,6 +59,35 @@ def test_a_kick_gets_its_hat_only_where_the_recording_is_bright() -> None:
     part.notes = [n for n in played.notes if n not in under]
     assert len(under) == 8 and _hits(split_strikes(part, _wave(played))) == _hits(played)
     assert _hits(split_strikes(part, _wave(part))) == _hits(part)
+
+
+def test_a_ripple_in_a_long_kick_is_not_another_kick() -> None:
+    played = beat(8, 25)
+    wave = _wave(played)
+    wave = wave * (1 + 0.3 * np.sin(2 * np.pi * 7 * np.arange(len(wave)) / RATE)).astype(np.float32)
+    part = deepcopy(played)
+    ripples = [n.start + 0.125 for n in played.notes if n.pitch == 36]
+    part.notes += [pretty_midi.Note(90, 36, time, time + 0.05) for time in ripples]
+    assert len(ripples) == 24 and _hits(settle_kicks(part, wave)) == _hits(played)
+
+
+def test_a_kick_under_a_snare_is_found_and_a_lone_snare_gets_none() -> None:
+    played = beat(8)
+    hidden = [pretty_midi.Note(94, 36, n.start, n.end) for n in played.notes if n.pitch == 38][::3]
+    part = deepcopy(played)
+    played.notes += hidden
+    settled = settle_kicks(part, _wave(played))
+    assert sorted(_hits(settled)) == sorted(_hits(played))
+    assert settled.notes is not part.notes and _hits(settle_kicks(part, _wave(part))) == _hits(part)
+
+
+def test_a_hat_that_was_called_a_kick_becomes_a_hat() -> None:
+    played = beat(8)
+    part = deepcopy(played)
+    wrong = [n for n in part.notes if n.pitch == 42 and round((n.start - 0.1) % 2, 2) == 0.25][:3]
+    for note in wrong:
+        note.pitch = 36
+    assert len(wrong) == 3 and _hits(settle_kicks(part, _wave(played))) == _hits(played)
 
 
 def test_a_leak_from_another_stem_gains_no_hit() -> None:

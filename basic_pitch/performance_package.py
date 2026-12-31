@@ -231,15 +231,16 @@ def save_package(
         check = MixCheck(source) if references else None
         if check is not None:
             after, parts, references, choices["routes"] = _route(after, parts, references, check)
-        if check is not None and corrections:
-            print("Looking for lost attacks and uneven drum hits...")
-            after, references, choices["edits"] = try_edits(after, references, check)
-            parts = _replay(parts, after, [edit["track"] for edit in choices["edits"] if edit["accepted"]])
         if check is not None and match_sounds:
             print("Comparing voice and drum sounds with their stems...")
             after, choices["sounds"], tried = choose_sounds(after, references, check)
             resounded = [n for choice in choices["sounds"].values() for n in choice.get("tracks", [choice["track"]])]
             parts = _replay(parts, after, resounded)
+        # The right kit comes first. A corrected hit on the wrong kit can measure worse than a wrong hit.
+        if check is not None and corrections:
+            print("Looking for lost attacks, split notes and uneven drum hits...")
+            after, references, choices["edits"] = try_edits(after, references, check)
+            parts = _replay(parts, after, [edit["track"] for edit in choices["edits"] if edit["accepted"]])
         if any(choices.values()):
             riffs = riff_report(parts, after)
         # A louder arrangement must not make the unchanged bass and drums quieter in B than in A.

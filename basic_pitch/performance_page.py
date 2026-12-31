@@ -128,7 +128,7 @@ def _choices(choices: Mapping[str, Any], auditions: Sequence[Mapping[str, str]])
                 f"<td>{escape(trial['reason'])}</td><td>{status}</td></tr>"
             )
     for edit in choices.get("edits", []):
-        parts = [f"{edit[key]} {key}" for key in ("added", "removed", "changed") if edit.get(key)]
+        parts = [f"{edit[key]} {key}" for key in ("added", "removed", "joined", "changed") if edit.get(key)]
         rows.append(
             f"<tr><th scope='row'>{escape(edit['track'])} · {escape(edit['edit'])}</th>"
             f"<td>{escape(edit['reason'])}. {', '.join(parts)}</td>"

@@ -117,6 +117,25 @@ def test_drum_hits_follow_the_stem_and_keep_their_channel() -> None:
     assert np.allclose([t for _, t in order[0]], [t for _, t in order[1]], atol=0.005)
 
 
+def test_a_split_bass_pulse_becomes_one_note_that_swells() -> None:
+    beats = [0.5 * i for i in range(1, 34)]
+    pumping = line("Bass", [(41, t, t + 0.42) for t in beats], 38)
+    for t in beats:
+        pumping.control_changes += [
+            pretty_midi.ControlChange(11, round(127 * 10 ** (-0.8 * (1 - step / 8))), t + step / 100)
+            for step in range(9)
+        ]
+    pieces = [(41, t + a, t + b) for t in beats for a, b in ((0.0, 0.06), (0.06, 0.14), (0.14, 0.42))]
+    split = line("Bass", pieces, 38)
+    wave, drums = _solo(pumping), beat(8)
+    references = [_reference("bass", wave, "Bass"), _reference("drums", _solo(drums), "Drums")]
+    tracks, _, report = _run(song(split, drums), references, wave + _solo(drums))
+    edit = next(edit for edit in report if edit["edit"] == "Joined pulses")
+    assert edit["accepted"] and edit["joined"] >= 2 * (len(beats) - 2)
+    assert edit["stem"]["after"]["timing"] > edit["stem"]["before"]["timing"] + 0.1
+    assert len(tracks["Bass"].notes) == len(split.notes) - edit["joined"]
+
+
 def test_a_good_performance_is_not_touched() -> None:
     drums, guitar = beat(8), _picks()
     references = [_reference("drums", _solo(drums), "Drums"), _reference("guitar", _solo(guitar), "Guitar")]

@@ -27,6 +27,7 @@ _NEIGHBOURS = 10
 _FEWEST = 4
 _CLOSE = 4.5
 _FAINT = 40.0
+_RENEWED = 12.0  # A kick that is struck again adds this much to the low bands, in dB.
 
 _GROUPS = ((35, 36), (38, 40), (39,), (42, 44), (46,))
 _FAMILIES = {key: group[0] for group in _GROUPS for key in group}
@@ -205,6 +206,64 @@ def _elect(
     if not chosen and have:
         chosen = {max(have, key=lambda key: share.get(key, 0))}
     return chosen
+
+
+def settle_kicks(part: pretty_midi.Instrument, audio: np.ndarray) -> pretty_midi.Instrument:
+    """Return the part with a kick wherever the low band is struck, and nowhere else.
+
+    A long kick ripples as it fades, and a snare or a hat can land on such a ripple. Neither is a
+    new kick. A kick can also hide under a snare that starts with it. The clear kicks of the same
+    part show how loud a hidden one must be.
+    """
+    if not _usable(part, audio):
+        return part
+    power = _bands(audio)
+    strikes = [strike for strike in _strikes(part, power) if strike.notes]
+    shapes, _, firsts = _fingerprints(power, strikes)
+    bands = [_decibels(power[low:high].sum(axis=0)) for low, high in ((0, 2), (2, 5), (5, 10))]
+
+    def rises(first: int) -> List[float]:
+        before, after = slice(max(0, first - 5), max(1, first - 1)), slice(first, first + 8)
+        return [float(band[after].max() - np.median(band[before])) for band in bands]
+
+    found = [(s, rises(first), float(bands[0][first : first + 10].max())) for s, first in zip(strikes, firsts)]
+    clear = [
+        (level, note)
+        for strike, rise, level in found
+        for note in strike.notes
+        if _family(note.pitch) == 35 and rise[0] > _RENEWED
+    ]
+    if len(clear) < _FEWEST:
+        return part
+    usual = float(np.median([level for level, _ in clear]))
+    pitches = [note.pitch for _, note in clear]
+    pitch = max(sorted(set(pitches)), key=pitches.count)
+    velocity = float(np.median([note.velocity for _, note in clear]))
+    length = float(np.median([note.end - note.start for _, note in clear]))
+    result = deepcopy(part)
+    result.notes = []
+    others = [i for i, strike in enumerate(strikes) if all(_family(note.pitch) != 35 for note in strike.notes)]
+    for i, (strike, (low, mid, high), level) in enumerate(found):
+        rest = [note for note in strike.notes if _family(note.pitch) != 35]
+        if len(rest) == len(strike.notes):
+            result.notes += deepcopy(rest)
+            if low > _RENEWED and level > usual - 8:
+                strength = int(np.clip(velocity * 10 ** ((level - usual) / 40), 12, 120))
+                result.notes.append(pretty_midi.Note(strength, pitch, strike.time, strike.time + length))
+        elif low >= 4 or (level > usual - 6 and max(mid, high) >= 5):
+            # If the low band was already full, another band has to show the attack.
+            result.notes += deepcopy(list(strike.notes))
+        elif rest or max(mid, high) < 10 or not others:
+            result.notes += deepcopy(rest)
+        else:
+            # Something was struck, but it was not the kick. It is what it sounds most like.
+            alike = min(others, key=lambda j: float(np.mean((shapes[j] - shapes[i]) ** 2)))
+            for note in strikes[alike].notes:
+                other = deepcopy(strike.notes[0])
+                other.pitch = note.pitch
+                result.notes.append(other)
+    result.notes.sort(key=lambda n: (n.start, n.pitch))
+    return result
 
 
 def split_strikes(part: pretty_midi.Instrument, audio: np.ndarray) -> pretty_midi.Instrument:
