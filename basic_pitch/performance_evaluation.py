@@ -1,17 +1,12 @@
 """Measure rendered performances against their recording on a shared timeline."""
 
 from dataclasses import dataclass
-from math import gcd
 from pathlib import Path
 import subprocess
-from tempfile import TemporaryDirectory
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import pretty_midi
 from scipy import ndimage, signal
-
-from basic_pitch.performance_render import render_performance
 
 _RATE = 16000
 _HOP = _RATE // 100  # 10 ms. Positive lags mean playback is late.
@@ -26,10 +21,6 @@ class _Features:
     prominent: np.ndarray
     attacks: np.ndarray
     chroma: np.ndarray
-
-
-# The recorded part, then its solo in A and in B, by track name.
-Evidence = Dict[str, Tuple[_Features, _Features, _Features]]
 
 
 def _decode(path: Path) -> np.ndarray:
@@ -235,11 +226,11 @@ def _compare(ref: _Features, before: _Features, after: _Features, part: str) -> 
     return summary
 
 
-def _select(windows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _select(windows: List[Dict[str, Any]], limit: int = 5) -> List[Dict[str, Any]]:
     """Avoid adjacent duplicates and prefer a spread of problems and parts."""
     candidates = sorted(windows, key=lambda item: item["start"])
     chosen: List[Dict[str, Any]] = []
-    while candidates and len(chosen) < 5:
+    while candidates and len(chosen) < limit:
 
         def rank(item: Dict[str, Any]) -> float:
             repeats = sum(c["part"] == item["part"] and c["kind"] == item["kind"] for c in chosen)
@@ -255,47 +246,4 @@ def evaluate_audio(source: Path, before: Path, after: Path) -> Dict[str, Any]:
     """Compare local audio files, in seconds from the start of the recording."""
     reference = _features(_decode(source))
     frames = len(reference.active)
-    result = _compare(reference, _features(_decode(before), frames), _features(_decode(after), frames), "Full mix")
-    result["parts"] = {}
-    return result
-
-
-def _solo(midi: pretty_midi.PrettyMIDI, part: pretty_midi.Instrument, length: int) -> _Features:
-    """Render exactly the track and controllers in the constant-tempo package."""
-    solo = pretty_midi.PrettyMIDI(resolution=midi.resolution, initial_tempo=midi.get_tempo_changes()[1][0])
-    solo.instruments.append(part)
-    with TemporaryDirectory() as tmp:
-        wav = Path(tmp) / "part.wav"
-        render_performance(solo, 22050, wav=wav)
-        return _features(_decode(wav), length)
-
-
-def evaluate_parts(
-    report: Dict[str, Any],
-    references: Mapping[str, Tuple[np.ndarray, int]],
-    before: pretty_midi.PrettyMIDI,
-    after: pretty_midi.PrettyMIDI,
-) -> Evidence:
-    """Use the original separation to reveal problems masked by other instruments.
-
-    Return the measured features of each compared part, so a correction can reuse them.
-    """
-    evidence: Evidence = {}
-    windows = list(report["issues"])
-    for name, (samples, rate) in references.items():
-        old = [p for p in before.instruments if p.name == name]
-        new = [p for p in after.instruments if p.name == name]
-        if len(old) != 1 or len(new) != 1 or not np.any(samples):
-            continue
-        common = gcd(_RATE, rate)
-        ref = _features(signal.resample_poly(samples, _RATE // common, rate // common))
-        if not ref.active.any():
-            continue
-        a = _solo(before, old[0], len(ref.active))
-        b = _solo(after, new[0], len(ref.active))
-        evidence[name] = (ref, a, b)
-        part = _compare(ref, a, b, name)
-        report["parts"][name] = part
-        windows.extend(part["issues"])
-    report["issues"] = _select(windows)
-    return evidence
+    return _compare(reference, _features(_decode(before), frames), _features(_decode(after), frames), "Full mix")

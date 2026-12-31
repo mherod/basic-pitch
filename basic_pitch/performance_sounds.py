@@ -1,0 +1,433 @@
+"""Choose how a performance sounds by playing each option and comparing it with its stem.
+
+Every choice here starts from notes that are already decided. A route is another way to
+split the same singing between tracks. A sound is another General MIDI program, with the
+expression or velocities that suit it. The full mix has a veto over both.
+
+These are measurements. They narrow the options down, and a listener still has to agree.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pretty_midi
+from pretty_midi import Instrument as Track
+from pretty_midi import PrettyMIDI as Midi
+from scipy import signal
+
+from basic_pitch import performance_evaluation as ev
+from basic_pitch import performance_stems as stems
+from basic_pitch.performance_hits import RATE, audition_kits, compare_hits, shape_velocities
+from basic_pitch.performance_render import play_tracks
+from basic_pitch.performance_voice import VOICES, audition_voices, compare_voice, voice_distance, voice_spectra
+from basic_pitch.soundfont import Preset, write_soundfont
+from basic_pitch.source_kit import build_kit
+from basic_pitch.source_voice import build_voice
+
+_VOLUME = 7
+_LEGATO = 68
+_PRESENCE = (1200, 4000)
+
+_Option = Tuple[Dict[str, Any], Track]
+
+
+def swap_tracks(midi: Midi, old: Sequence[str], new: Sequence[Track]) -> Midi:
+    """Return a shallow copy with some tracks replaced where the first of them stood."""
+    result = copy(midi)
+    at = next((i for i, t in enumerate(midi.instruments) if t.name in old), len(midi.instruments))
+    kept = [(i, t) for i, t in enumerate(midi.instruments) if t.name not in old]
+    result.instruments = [t for i, t in kept if i < at] + list(new) + [t for i, t in kept if i >= at]
+    return result
+
+
+class MixCheck:
+    """Compare full mixes with the recording, decoded once."""
+
+    def __init__(self, source: Path) -> None:
+        self.ref = ev._features(ev._decode(source))
+
+    def measure(self, midi: Midi, fonts: Sequence[Path] = ()) -> Dict[str, Any]:
+        count = len(self.ref.active)
+        wave = stems.resample(play_tracks(midi, midi.instruments, RATE, fonts), RATE, ev._RATE)
+        return ev._measure(self.ref, ev._features(wave, count), 0, count)
+
+
+def _harm(old: Mapping[str, Any], new: Mapping[str, Any], tolerance: float = 0.01) -> Optional[str]:
+    """Name the first mix measurement that a change makes clearly worse."""
+    for key, label in (("timing", "attack match"), ("pitch", "pitch match"), ("coverage", "sound coverage")):
+        if old[key] is not None and (new[key] is None or new[key] < old[key] - tolerance):
+            return f"Lower {label} in the full mix"
+    return None
+
+
+def _average(values: Sequence[Optional[float]]) -> float:
+    return float(np.mean([value or 0.0 for value in values]))
+
+
+def _same_voice(wave: np.ndarray, glides: Sequence[pretty_midi.Note], sung: Sequence[pretty_midi.Note]) -> bool:
+    """Tell whether the glides have the singer's tone. Without enough evidence, assume they do not.
+
+    A synth lead in the vocal stem keeps a spectrum of its own. Compare each glide with its
+    nearest sung notes, and expect no more distance than between the sung notes themselves.
+    """
+    spectra = voice_spectra(wave, len(wave) // (ev._RATE // 100))
+
+    def tones(notes: Sequence[pretty_midi.Note]) -> np.ndarray:
+        rows = []
+        for note in notes:
+            block = spectra[round(note.start * 100) : round(note.end * 100)]
+            if len(block) >= 5 and block.max() > spectra.max() - 40:
+                mean = block.mean(axis=0)
+                mean = np.maximum(mean, mean.max() - 40)
+                rows.append(mean - mean.mean())
+        return np.array(rows)
+
+    a, b = tones(glides), tones(sung)
+    if not len(a) or len(b) < 12:
+        return False
+
+    def nearest(x: np.ndarray, skip: int) -> np.ndarray:
+        distance = np.sqrt(np.mean((x[:, None] - b[None]) ** 2, axis=2))
+        return np.asarray(np.sort(distance, axis=1)[:, skip : skip + 4].mean(axis=1))
+
+    return bool(np.median(nearest(a, 0)) <= np.percentile(nearest(b, 1), 75))
+
+
+def choose_route(item: stems.StemReference, midi: Midi, check: MixCheck) -> Tuple[str, List[Dict[str, Any]]]:
+    """Play each way of splitting a stem, and choose the one closest to it alone and in the mix.
+
+    A route without the separate lead cannot win unless the glides have the singer's own tone,
+    and it follows them about as well. If they do, one voice should not change instrument in
+    the middle of a phrase, so that route wins a near tie.
+    """
+    low = stems.resample(item.samples, item.rate, ev._RATE)
+    ref = ev._features(low)
+    count = len(ref.active)
+    line = stems.track_melody(low, "melody")
+    names = list(item.routes)
+    leads = {track.name: track for route in item.routes.values() for key, track in route.items() if key != item.stem}
+    cues = [note for track in leads.values() for note in track.notes]
+    glides = np.zeros(count, dtype=bool)
+    for note in cues:
+        glides[round(note.start * 100) : round(note.end * 100)] = True
+    main = item.routes[names[0]][item.stem]
+    apart = [n for n in main.notes if not glides[round(n.start * 100) : round(n.end * 100)].any()]
+    same = _same_voice(low, cues, apart)
+
+    def audition(name: str) -> Dict[str, Any]:
+        tracks = [track for track in item.routes[name].values() if track.notes]
+        candidate = swap_tracks(midi, item.after, tracks)
+        wave = stems.resample(stems.play_stem(candidate, tracks, count), RATE, ev._RATE)
+        scores = ev._measure(ref, ev._features(wave, count), 0, count)
+        played = stems.track_melody(wave, "melody")
+        contour = stems.compare_contours(line, played, np.ones(count, dtype=bool))
+        slides = stems.compare_contours(line, played, glides)
+        mix = check.measure(candidate)
+        alone = [scores["timing"], scores["pitch"], scores["coverage"], stems.followed(contour)]
+        return {
+            "route": name,
+            "tracks": [track.name for track in tracks],
+            "stem": {k: scores[k] for k in ("timing", "pitch", "coverage", "missing_seconds")},
+            "melody": contour,
+            "glide_match": stems.followed(slides),
+            "mix": {k: mix[k] for k in ("timing", "pitch", "coverage")},
+            "score": round(
+                0.6 * _average(alone) + 0.4 * _average([mix[k] for k in ("timing", "pitch", "coverage")]), 4
+            ),
+        }
+
+    with ThreadPoolExecutor(3) as pool:
+        trials = list(pool.map(audition, names))
+    best = max(trial["glide_match"] for trial in trials)
+    for trial in trials:
+        trial["reason"] = ""
+        if not set(leads) <= set(trial["tracks"]):
+            if not same:
+                trial["reason"] = "The glides may be another instrument"
+            elif trial["glide_match"] < best - 0.1:
+                trial["reason"] = "Loses the pitch of the glides"
+    allowed = [trial for trial in trials if not trial["reason"]]
+
+    def preference(trial: Dict[str, Any]) -> float:
+        """Routes come in order of preference. A later one needs a clear lead."""
+        whole = not set(leads) <= set(trial["tracks"])
+        return float(trial["score"]) - (0.0 if whole else 0.005 * (1 + trials.index(trial)))
+
+    chosen = max(allowed, key=preference)
+    for trial in trials:
+        trial["chosen"] = trial is chosen
+        trial["reason"] = trial["reason"] or ("Closest to the stem and the mix" if trial is chosen else "Less close")
+    return str(chosen["route"]), trials
+
+
+def _above(part: np.ndarray, rest: np.ndarray, rate: int, edges: Tuple[float, float]) -> float:
+    """Return how far a part stands above the others in one band, in dB."""
+    band = signal.butter(2, (edges[0], min(edges[1], 0.45 * rate)), btype="bandpass", fs=rate, output="sos")
+    a, b = (stems.loudness(signal.sosfilt(band, wave), rate) for wave in (part, rest))
+    return a - b
+
+
+def _set_volume(part: Track, volume: int) -> Track:
+    result = copy(part)
+    kept = [c for c in part.control_changes if c.number != _VOLUME]
+    result.control_changes = [pretty_midi.ControlChange(_VOLUME, volume, 0.0), *kept]
+    return result
+
+
+def balance(
+    part: Track, midi: Midi, item: stems.StemReference, backing: np.ndarray, fonts: Sequence[Path] = ()
+) -> Tuple[Track, Dict[str, float]]:
+    """Set a part as far above the others as its stem is above the rest of the recording.
+
+    Backing is the sum of the other stems. Also report how far the part stands out from 1.2
+    to 4 kHz, where words and attacks are clear.
+    """
+    rest = [t for t in midi.instruments if t.name not in item.after and t.notes]
+    if not rest or not np.any(item.samples) or not np.any(backing):
+        return part, {}
+    edges = (40, 12000) if part.is_drum else (150, 6500)
+    ours = play_tracks(midi, [_set_volume(part, 100)], RATE, fonts)
+    theirs = play_tracks(midi, rest, RATE, fonts)
+    change = _above(item.samples, backing, item.rate, edges) - _above(ours, theirs, RATE, edges)
+    # A channel's level follows 40 log10(volume / 127), and starts at 100.
+    volume = int(np.clip(round(100 * 10 ** (change / 40)), 40, 127))
+    presence = _above(ours, theirs, RATE, _PRESENCE) + 40 * float(np.log10(volume / 100))
+    return _set_volume(part, volume), {
+        "volume": volume,
+        "presence_above_rest_db": round(presence, 2),
+        "recorded_presence_above_rest_db": round(_above(item.samples, backing, item.rate, _PRESENCE), 2),
+    }
+
+
+def _backing(references: Sequence[stems.StemReference], stem: str) -> np.ndarray:
+    others = [r.samples for r in references if r.stem != stem]
+    return np.sum(others, axis=0) if others else np.zeros(1)
+
+
+def _voice_track(item: Optional[stems.StemReference], midi: Midi) -> Optional[Track]:
+    """Find the sung line. Other automation, such as a vocal effect's, needs its own sound."""
+    for track in _own_tracks(item, midi):
+        numbers = {c.number for c in track.control_changes}
+        if not track.is_drum and track.program in VOICES and numbers <= {_VOLUME, 11, _LEGATO}:
+            return track
+    return None
+
+
+def _drum_track(item: Optional[stems.StemReference], midi: Midi) -> Optional[Track]:
+    return next((track for track in _own_tracks(item, midi) if track.is_drum), None)
+
+
+def _own_tracks(item: Optional[stems.StemReference], midi: Midi) -> List[Track]:
+    """List a sounding stem's tracks. Leave out a name that two tracks share."""
+    if item is None or not np.any(item.samples):
+        return []
+    names = [track.name for track in midi.instruments]
+    return [t for t in midi.instruments if t.name in item.after and t.notes and names.count(t.name) == 1]
+
+
+def _settle(
+    midi: Midi,
+    name: str,
+    options: Sequence[Tuple[Dict[str, Any], Track]],
+    finish: Callable[[Dict[str, Any], Track], Tuple[Track, Optional[str]]],
+    check: MixCheck,
+    current: Dict[str, Any],
+    target: str,
+) -> Tuple[Midi, Dict[str, Any]]:
+    """Keep the closest option that improves the part without harming the full mix."""
+    settled = False
+    for trial, candidate in options:
+        trial.update(chosen=False, reason="Less close")
+        if settled:
+            continue
+        candidate, reason = finish(trial, candidate)
+        if reason is None:
+            option = swap_tracks(midi, [name], [candidate])
+            measured = check.measure(option)
+            reason = _harm(current, measured)
+            if reason is None:
+                midi, current, settled = option, measured, True
+        trial.update(chosen=reason is None, reason=reason or f"Closest to the recorded {target}")
+    return midi, current
+
+
+def choose_sounds(
+    midi: Midi, references: Sequence[stems.StemReference], check: MixCheck
+) -> Tuple[Midi, Dict[str, Any], Dict[str, List[Tuple[Dict[str, Any], Track]]]]:
+    """Give the sung line and the drums the General MIDI sounds closest to their stems.
+
+    Notes keep their pitch and time. Velocity, expression, volume and program can change. The
+    original sound stays if no other is clearly closer. Also return every option by stem, so a
+    listener can hear the ones that were not chosen.
+    """
+    by_stem = {item.stem: item for item in references}
+    singer, drummer = _voice_track(by_stem.get("vocals"), midi), _drum_track(by_stem.get("drums"), midi)
+
+    def recorded(stem: str, rate: int) -> np.ndarray:
+        return stems.resample(by_stem[stem].samples, by_stem[stem].rate, rate)
+
+    def sing(track: Track) -> np.ndarray:
+        return stems.resample(play_tracks(midi, [track], RATE), RATE, ev._RATE)
+
+    def strike(track: Track, rate: int = RATE) -> np.ndarray:
+        return play_tracks(midi, [track], rate)
+
+    with ThreadPoolExecutor(2) as pool:
+        voices = pool.submit(audition_voices, singer, recorded("vocals", ev._RATE), sing) if singer else None
+        kits = pool.submit(audition_kits, drummer, recorded("drums", RATE), strike) if drummer else None
+        singing: List[_Option] = voices.result() if voices else []
+        striking: List[_Option] = kits.result() if kits else []
+    report: Dict[str, Any] = {}
+    current = check.measure(midi) if singing or striking else {}
+
+    if singer and singing:
+        backing = _backing(references, "vocals")
+        old = compare_voice(recorded("vocals", ev._RATE), sing(singer))
+        levels = balance(singer, midi, by_stem["vocals"], backing)[1]
+        # The part has not been rebalanced yet. Report its level as it was.
+        if levels:
+            levels["presence_above_rest_db"] = round(
+                levels["presence_above_rest_db"] - 40 * float(np.log10(levels.pop("volume") / 100)), 2
+            )
+
+        def phrase(trial: Dict[str, Any], candidate: Track) -> Tuple[Track, Optional[str]]:
+            if old and voice_distance(trial) > voice_distance(old) - 0.5:
+                return candidate, "No closer to the recorded voice"
+            candidate, found = balance(candidate, midi, by_stem["vocals"], backing)
+            trial.update(found)
+            return candidate, None
+
+        midi, current = _settle(midi, singer.name, singing, phrase, check, current, "voice")
+        report["vocals"] = {"track": singer.name, "before": {**old, **levels}, "trials": [t for t, _ in singing]}
+
+    if drummer and striking:
+        wide, before = recorded("drums", RATE), drummer
+        first = compare_hits(wide, strike(before), before)
+
+        def hit(trial: Dict[str, Any], candidate: Track) -> Tuple[Track, Optional[str]]:
+            candidate = shape_velocities(candidate, wide, strike(candidate))
+            candidate, found = balance(candidate, midi, by_stem["drums"], _backing(references, "drums"))
+            trial.update(found, shaped=compare_hits(wide, strike(candidate), before))
+            keys = ("tone_db", "decay_db", "level_db")
+            closer = sum(trial["shaped"][k] for k in keys) < 0.97 * sum(first[k] for k in keys)
+            return candidate, None if closer else "No closer to the recorded hits"
+
+        midi, current = _settle(midi, before.name, striking, hit, check, current, "hits")
+        report["drums"] = {"track": before.name, "before": first, "trials": [t for t, _ in striking]}
+    return midi, report, {"vocals": singing, "drums": striking}
+
+
+def save_auditions(
+    midi: Midi,
+    options: Mapping[str, Sequence[Tuple[Dict[str, Any], Track]]],
+    evidence: Mapping[str, stems.StemEvidence],
+    folder: Path,
+) -> List[Dict[str, str]]:
+    """Write each sound that was not chosen as a solo, at the loudness of the stem's other auditions."""
+    jobs = [
+        (stem, trial, track)
+        for stem in options
+        if stem in evidence
+        for trial, track in options[stem][:4]
+        if not trial["chosen"]
+    ]
+
+    def save(job: Tuple[str, Dict[str, Any], Track]) -> Dict[str, str]:
+        stem, trial, track = job
+        name = f"{stem}-{trial['program']}.mp3"
+        stems.encode_audition(play_tracks(midi, [track], RATE), RATE, evidence[stem].level_db, folder / name)
+        return {"stem": stem, "sound": trial["sound"], "file": f"{folder.name}/{name}", "note": trial["reason"]}
+
+    if jobs:
+        folder.mkdir(exist_ok=True)
+    with ThreadPoolExecutor(4) as pool:
+        return list(pool.map(save, jobs))
+
+
+def build_source_sounds(
+    midi: Midi, references: Sequence[stems.StemReference], font: Path
+) -> Tuple[Optional[Midi], Dict[str, Any]]:
+    """Write a local instrument file whose sounds follow this recording, and return MIDI that plays it.
+
+    The voice is synthetic. Its vowels follow the singer's measured spectrum, and it holds no
+    recorded audio. The drum kit samples single hits from the drum stem. Without the
+    instrument file, both parts still play on a General MIDI synth.
+    """
+    by_stem = {item.stem: item for item in references}
+    presets: List[Preset] = []
+    report: Dict[str, Any] = {}
+    replaced: List[Tuple[str, Track]] = []
+    singer, drummer = _voice_track(by_stem.get("vocals"), midi), _drum_track(by_stem.get("drums"), midi)
+    if singer:
+        item = by_stem["vocals"]
+        # A preset replaces its program on every channel, so it needs one that nothing else uses.
+        used = {t.program for t in midi.instruments if t is not singer and not t.is_drum}
+        program = next((p for p in (singer.program, *VOICES) if p not in used), None)
+        report["vocals"] = {"track": singer.name}
+        try:
+            if program is None:
+                raise ValueError("Every voice program is in use")
+            voice, preset = build_voice(singer, item.samples, item.rate, program)
+            presets.append(preset)
+            replaced.append(("vocals", voice))
+            report["vocals"].update(sound="Synthetic voice shaped by the singer's vowels", program=program)
+        except ValueError as error:
+            report["vocals"]["skipped"] = str(error)
+    if drummer:
+        item = by_stem["drums"]
+        presets.append(build_kit(drummer, item.samples, item.rate))
+        replaced.append(("drums", drummer))
+        report["drums"] = {
+            "track": drummer.name,
+            "sound": "Single hits sampled from the drum stem",
+            "program": drummer.program,
+        }
+    if not presets:
+        return None, report
+    write_soundfont(font, "Basic Pitch source sounds", presets)
+    result = midi
+    for stem, track in replaced:
+        if track.is_drum:
+            wide = stems.resample(by_stem[stem].samples, by_stem[stem].rate, RATE)
+            track = shape_velocities(track, wide, play_tracks(midi, [track], RATE, [font]))
+        result = swap_tracks(result, [track.name], [track])
+    for stem, track in replaced:
+        track = next(t for t in result.instruments if t.name == track.name)
+        track, levels = balance(track, result, by_stem[stem], _backing(references, stem), [font])
+        report[stem].update(levels)
+        result = swap_tracks(result, [track.name], [track])
+    return result, report
+
+
+def measure_source_sounds(
+    midi: Midi,
+    references: Sequence[stems.StemReference],
+    font: Path,
+    evidence: Mapping[str, stems.StemEvidence],
+    check: MixCheck,
+) -> Dict[str, Any]:
+    """Measure the local sounds in the same way as the General MIDI ones, and save solos beside the font."""
+    result: Dict[str, Any] = {"mix": check.measure(midi, [font])}
+    for item in references:
+        tracks = [t for t in midi.instruments if t.name in item.after and t.notes]
+        if item.stem not in ("vocals", "drums") or item.stem not in evidence or not tracks:
+            continue
+        low = stems.resample(item.samples, item.rate, ev._RATE)
+        ref = ev._features(low)
+        count = len(ref.active)
+        wave = stems.play_stem(midi, tracks, count, [font])
+        played = stems.resample(wave, RATE, ev._RATE)
+        entry = ev._measure(ref, ev._features(played, count), 0, count)
+        if item.stem == "vocals":
+            line, sung = (stems.track_melody(x, "melody") for x in (low, played))
+            entry["melody"] = stems.compare_contours(line, sung, np.ones(count, dtype=bool))
+            entry["sound"] = compare_voice(low, played)
+        else:
+            wide = stems.resample(item.samples, item.rate, RATE)
+            entry["hits"] = compare_hits(wide, wave, next(t for t in tracks if t.is_drum))
+        result[item.stem] = entry
+        stems.encode_audition(wave, RATE, evidence[item.stem].level_db, font.with_name(f"{item.stem}-enhanced.mp3"))
+    return result

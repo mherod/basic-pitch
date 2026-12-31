@@ -74,6 +74,12 @@ def test_performance_protects_extracted_sounds_and_forwards_tuning() -> None:
     part, audio = _fragments(22050)
     tracks, stems = {"vocals": part}, {"vocals": audio}
     assert not arrange(tracks, stems, 22050, 120, protected={"vocals"})
-    result = arrange(tracks, stems, 22050, 120, tune_strength=1)
-    assert len(result["vocals"].notes) == 10
-    assert all(b.pitch == 0 for b in result["vocals"].pitch_bends)
+    resting = {}
+    for strength in (0.0, 1.0):
+        voice = arrange(tracks, stems, 22050, 120, tune_strength=strength)["vocals"]
+        assert len(voice.notes) == 10
+        # Full tuning centers every held note. Small movements around it are kept.
+        held = [[b.pitch for b in voice.pitch_bends if n.start + 0.1 < b.time < n.end - 0.1] for n in voice.notes]
+        resting[strength] = [np.median(bends) / 4096 for bends in held]
+    assert resting[0.0] == pytest.approx([0.18] * 10, abs=0.03)
+    assert resting[1.0] == pytest.approx([0] * 10, abs=0.02)

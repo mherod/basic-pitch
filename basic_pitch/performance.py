@@ -2,7 +2,7 @@
 
 from bisect import bisect_left
 from copy import deepcopy
-from typing import Dict, Iterable, List, Mapping
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 import numpy as np
 import pretty_midi
@@ -25,8 +25,21 @@ from basic_pitch.performance_siren import perform_siren
 from basic_pitch.performance_texture import perform_texture
 from basic_pitch.performance_timbre import perform_noise, perform_other
 from basic_pitch.performance_vocal_fx import perform_vocal_fx
+from basic_pitch.performance_voice import connect_voice
 
 RESOLUTION = 960
+
+# Parts split from a stem of another name. A long sweep can cross two stems.
+_SOURCES = {
+    "noise": ("drums", "vocals"),
+    "lead": ("vocals",),
+    "resonance": ("guitar",),
+    "ringing": ("guitar",),
+    "horn": ("other",),
+    "siren": ("other",),
+    "reed": ("other",),
+    "sweep": ("other",),
+}
 
 
 def _wide_wheel(part: pretty_midi.Instrument, bpm: float) -> None:
@@ -77,6 +90,78 @@ def _without_fragments(part: pretty_midi.Instrument, effect: pretty_midi.Instrum
     return residual
 
 
+def source_stems(key: str) -> Tuple[str, ...]:
+    """Name the stems that an arranged part can come from. A part keeps the name of its own stem."""
+    while key.endswith("_fx"):
+        key = key[:-3]
+    return _SOURCES.get(key, (key,))
+
+
+def _beside(part: pretty_midi.Instrument, lead: pretty_midi.Instrument) -> pretty_midi.Instrument:
+    """Leave each glide to the lead. Keep lower lines, and what a note sings before or after a glide."""
+    result = deepcopy(part)
+    result.notes = []
+    for note in deepcopy(part.notes):
+        pieces = [(note.start, note.end)]
+        for cue in lead.notes:
+            if note.pitch >= cue.pitch - 12:
+                pieces = [
+                    piece
+                    for start, end in pieces
+                    for piece in ((start, min(end, cue.start)), (max(start, cue.end), end))
+                    if piece[1] - piece[0] >= 0.06
+                ]
+        for start, end in dict.fromkeys(pieces):
+            result.notes.append(pretty_midi.Note(note.velocity, note.pitch, start, end))
+    result.notes.sort(key=lambda n: n.start)
+    return result
+
+
+def _sing(
+    part: pretty_midi.Instrument,
+    audio: np.ndarray,
+    sample_rate: int,
+    bpm: float,
+    tune_strength: float,
+) -> pretty_midi.Instrument:
+    """Follow a sung line, then join the syllables that the singer joins. Return other parts unchanged."""
+    line = refine_singing(part, audio, sample_rate, bpm, tune_strength)
+    if line is part and _fragmented(part):
+        return part
+    return connect_voice(line, audio, sample_rate, tune_strength)
+
+
+def _fragmented(part: pretty_midi.Instrument) -> bool:
+    """Tell short cuts from syllables, for a line that the recorded voice did not confirm."""
+    return not part.notes or bool(np.median([n.end - n.start for n in part.notes]) <= 0.16)
+
+
+def _split_vocals(
+    source: pretty_midi.Instrument,
+    residual: pretty_midi.Instrument,
+    lead: pretty_midi.Instrument,
+    audio: np.ndarray,
+    sample_rate: int,
+    bpm: float,
+    tune_strength: float,
+) -> Tuple[bool, Dict[str, Dict[str, pretty_midi.Instrument]]]:
+    """List ways to play a vocal stem that contains glides, with the best supported first.
+
+    A few slides in a sung melody do not turn the rest of it into an effect. The glides
+    stay in the first route, because they can also belong to a synth lead.
+    """
+    cuts = {"vocals": _accompaniment(residual, "Vocal cuts", 54, 0.83), "lead": lead}
+    line = refine_singing(source, audio, sample_rate, bpm, tune_strength)
+    if line is source and _fragmented(source):
+        return False, {"Glides and vocal cuts": cuts}
+    both = {"vocals": connect_voice(_beside(line, lead), audio, sample_rate, tune_strength), "lead": lead}
+    if line is source:
+        # Long notes could be singing or held samples. Keep the cuts unless the audio decides.
+        return False, {"Glides and vocal cuts": cuts, "Glides and singing": both}
+    whole = {"vocals": connect_voice(line, audio, sample_rate, tune_strength)}
+    return True, {"Glides and singing": both, "Singing alone": whole, "Glides and vocal cuts": cuts}
+
+
 def arrange(
     tracks: Mapping[str, pretty_midi.Instrument],
     audio: Mapping[str, np.ndarray],
@@ -84,8 +169,14 @@ def arrange(
     bpm: float,
     protected: Iterable[str] = (),
     tune_strength: float = 0.45,
+    routes: Optional[Dict[str, Dict[str, Dict[str, pretty_midi.Instrument]]]] = None,
 ) -> Dict[str, pretty_midi.Instrument]:
-    """Return only replacements and extra parts. Never restore notes removed by the sound detector."""
+    """Return only replacements and extra parts. Never restore notes removed by the sound detector.
+
+    If routes is supplied, fill it with other ways to split a stem between parts. Each route maps
+    part names to tracks, and the first one is in the returned arrangement. A caller that can
+    render audio can play them all and choose the closest.
+    """
     changes: Dict[str, pretty_midi.Instrument] = {}
     available = (tracks.keys() & audio.keys()) - set(protected)
 
@@ -127,9 +218,18 @@ def arrange(
         if lead and lead.notes:
             _wide_wheel(lead, bpm)
             add("lead", lead)
-            changes["vocals"] = _accompaniment(residual, "Vocal cuts", 54, 0.83)
+            sung, options = _split_vocals(
+                tracks["vocals"], residual, lead, audio["vocals"], sample_rate, bpm, tune_strength
+            )
+            changes["vocals"] = next(iter(options.values()))["vocals"]
+            if routes is not None and len(options) > 1:
+                name = next(key for key, part in changes.items() if part is lead)
+                routes["vocals"] = {
+                    route: {name if key == "lead" else key: part for key, part in parts.items()}
+                    for route, parts in options.items()
+                }
             # Short, infrequent plucks often double the lead in the separated guitar.
-            if "guitar" in available and "guitar" not in changes and tracks["guitar"].notes:
+            if not sung and "guitar" in available and "guitar" not in changes and tracks["guitar"].notes:
                 guitar = tracks["guitar"]
                 duration = len(audio["guitar"]) / sample_rate
                 if len(guitar.notes) < duration and np.median([n.end - n.start for n in guitar.notes]) < 0.25:
@@ -141,7 +241,7 @@ def arrange(
                 if vocal is not tracks["vocals"]:
                     _wide_wheel(vocal, bpm)
             if vocal is tracks["vocals"]:
-                vocal = refine_singing(vocal, audio["vocals"], sample_rate, bpm, tune_strength)
+                vocal = _sing(vocal, audio["vocals"], sample_rate, bpm, tune_strength)
             if vocal is not tracks["vocals"]:
                 changes["vocals"] = vocal
 

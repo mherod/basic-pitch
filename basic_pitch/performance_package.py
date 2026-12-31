@@ -3,7 +3,7 @@
 import json
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import numpy as np
@@ -13,12 +13,32 @@ from basic_pitch.inference import save_note_events
 from basic_pitch.performance import performance_events
 from basic_pitch.performance_comparison import render_comparison, transcode_source
 from basic_pitch.performance_corrections import correct_performance
-from basic_pitch.performance_evaluation import Evidence, evaluate_audio, evaluate_parts
+from basic_pitch.performance_evaluation import _decode, _select, evaluate_audio
 from basic_pitch.performance_page import write_review_page
-from basic_pitch.performance_render import render_performances
+from basic_pitch.performance_render import play_tracks, render_performances
 from basic_pitch.performance_review import review_performance
+from basic_pitch.performance_sounds import (
+    MixCheck,
+    build_source_sounds,
+    choose_route,
+    choose_sounds,
+    measure_source_sounds,
+    save_auditions,
+    swap_tracks,
+)
+from basic_pitch.performance_stems import (
+    StemEvidence,
+    StemReference,
+    compare_stems,
+    encode_audition,
+    loudness,
+    renamed,
+)
+from basic_pitch.performance_takes import check_riffs, takes_to_check
 from basic_pitch.sound_events import SoundEvent, save_sound_events
 from basic_pitch.stems import StemTranscriptionResult, replay_result, riff_report
+
+_FOLDERS = (PurePosixPath("."), PurePosixPath("parts"), PurePosixPath("stems"))
 
 
 def _destination(source: Path, output: Path) -> Path:
@@ -45,7 +65,7 @@ def _obsolete(stage: Path, target: Path) -> List[Path]:
         with ZipFile(target / "package.zip") as archive:
             for entry in archive.infolist():
                 file = target / entry.filename
-                if PurePosixPath(entry.filename).parent not in (PurePosixPath("."), PurePosixPath("parts")):
+                if PurePosixPath(entry.filename).parent not in _FOLDERS:
                     continue
                 if (stage / entry.filename).exists() or file.is_symlink() or file.parent.is_symlink():
                     continue
@@ -79,16 +99,97 @@ def _publish(stage: Path, target: Path, overwrite: bool) -> None:
         print(f"Removed {file}, which the new arrangement no longer includes")
 
 
+def _replay(
+    parts: Mapping[str, StemTranscriptionResult], midi: pretty_midi.PrettyMIDI, names: Iterable[str]
+) -> Dict[str, StemTranscriptionResult]:
+    """Bring the results of changed tracks into line with the MIDI."""
+    played = {track.name: track for track in midi.instruments if track.name in set(names)}
+    tempo = float(midi.get_tempo_changes()[1][0])
+    return {
+        name: (
+            replay_result(part, played[part.instrument.name], tempo)
+            if part.instrument.notes and part.instrument.name in played
+            else part
+        )
+        for name, part in parts.items()
+    }
+
+
+def _route(
+    midi: pretty_midi.PrettyMIDI,
+    parts: Mapping[str, StemTranscriptionResult],
+    references: Sequence[StemReference],
+    check: MixCheck,
+) -> Tuple[pretty_midi.PrettyMIDI, Dict[str, StemTranscriptionResult], List[StemReference], Dict[str, Any]]:
+    """Play the ways a stem can be split between tracks. Keep the closest."""
+    parts = dict(parts)
+    tempo = float(midi.get_tempo_changes()[1][0])
+    chosen: List[StemReference] = []
+    report: Dict[str, Any] = {}
+    for item in references:
+        if len(item.routes) > 1:
+            print(f"Comparing {len(item.routes)} ways to play the {item.stem} stem...")
+            name, trials = choose_route(item, midi, check)
+            report[item.stem] = {"chosen": name, "trials": trials}
+            tracks = {key: track for key, track in item.routes[name].items() if track.notes}
+            for key in {key for route in item.routes.values() for key in route} - set(tracks):
+                parts.pop(key, None)
+            for key, track in tracks.items():
+                result = parts.get(key, StemTranscriptionResult(key, track, []))
+                parts[key] = replay_result(result, track, tempo)
+            midi = swap_tracks(midi, item.after, list(tracks.values()))
+            item = renamed(item, [track.name for track in tracks.values()])
+        chosen.append(item)
+    return midi, parts, chosen, report
+
+
 def _evaluate(
     source: Path,
     stage: Path,
-    references: Optional[Mapping[str, Tuple[np.ndarray, int]]],
+    references: Sequence[StemReference],
     before: pretty_midi.PrettyMIDI,
     after: pretty_midi.PrettyMIDI,
-) -> Tuple[Dict[str, Any], Evidence]:
-    """Measure the staged renders, then each part with a comparable stem."""
+) -> Tuple[Dict[str, Any], Dict[str, StemEvidence]]:
+    """Measure the staged renders, then every stem against all of its own tracks."""
     report = evaluate_audio(source, stage / "before.mp3", stage / "performance.mp3")
-    return report, evaluate_parts(report, references, before, after) if references else {}
+    if not references:
+        return report, {}
+    (stage / "stems").mkdir(exist_ok=True)
+    report["stems"], evidence = compare_stems(references, before, after, stage / "stems")
+    report["issues"] = _select(
+        [*report["issues"], *(issue for stem in report["stems"].values() for issue in stem["issues"])]
+    )
+    return report, evidence
+
+
+def _save_source_sounds(
+    stage: Path,
+    after: pretty_midi.PrettyMIDI,
+    references: Sequence[StemReference],
+    evidence: Mapping[str, StemEvidence],
+    check: MixCheck,
+) -> List[Dict[str, str]]:
+    """Add a local instrument made from this recording. Nothing here goes into the ZIP."""
+    folder = stage / "sounds"
+    folder.mkdir(exist_ok=True)
+    font = folder / "source-sounds.sf2"
+    midi, report = build_source_sounds(after, references, font)
+    if midi is None:
+        print("No voice or drum part could use sounds from this recording")
+        return []
+    midi.write(str(folder / "source-sounds.mid"))
+    report["measured"] = measure_source_sounds(midi, references, font, evidence, check)
+    level = loudness(_decode(stage / "performance.mp3"), 16000)
+    wave = play_tracks(midi, midi.instruments, 44100, [font], mono=False)
+    encode_audition(wave, 44100, level, folder / "mix-enhanced.mp3")
+    (folder / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    note = "Local only. Made from this recording"
+    options = [{"stem": "mix", "sound": "Source sounds", "file": "sounds/mix-enhanced.mp3", "note": note}]
+    for stem in ("vocals", "drums"):
+        if (folder / f"{stem}-enhanced.mp3").exists() and "sound" in report.get(stem, {}):
+            sound = report[stem]["sound"]
+            options.append({"stem": stem, "sound": sound, "file": f"sounds/{stem}-enhanced.mp3", "note": note})
+    return options
 
 
 def save_package(
@@ -102,14 +203,17 @@ def save_package(
     wav: bool,
     overwrite: bool,
     sounds: Optional[Sequence[SoundEvent]] = None,
-    references: Optional[Mapping[str, Tuple[np.ndarray, int]]] = None,
+    references: Sequence[StemReference] = (),
     corrections: bool = True,
     allow_pitch: bool = True,
+    match_sounds: bool = True,
+    source_sounds: bool = False,
 ) -> None:
     """Keep the source recording separate from the rendered comparison and its portable archive.
 
-    With corrections, test small edits on the parts in references. Every exported file
-    describes the final performance, including any edits that were kept.
+    The references hold the separated stems and the tracks made from each. They decide between
+    ways to play a stem, choose sounds, and check every part alone. With corrections, small edits
+    are tested as well. Every exported file describes the final performance.
     """
     target = _destination(source, output)
     if not after.instruments:
@@ -117,9 +221,21 @@ def save_package(
     for name, part in parts.items():
         if part.instrument.notes and ("/" in name or "\\" in name):
             raise ValueError(f"Invalid stem name: {name}")
+    references = [item for item in references if np.any(item.samples)]
     with TemporaryDirectory(dir=output, prefix=".basic-pitch-") as tmp:
         stage = Path(tmp) / "package"
         (stage / "parts").mkdir(parents=True)
+        choices: Dict[str, Any] = {}
+        tried: Dict[str, Any] = {}
+        check = MixCheck(source) if references else None
+        if check is not None:
+            after, parts, references, choices["routes"] = _route(after, parts, references, check)
+        if check is not None and match_sounds:
+            print("Comparing voice and drum sounds with their stems...")
+            after, choices["sounds"], tried = choose_sounds(after, references, check)
+            parts = _replay(parts, after, [choice["track"] for choice in choices["sounds"].values()])
+        if any(choices.values()):
+            riffs = riff_report(parts, after)
         # A louder arrangement must not make the unchanged bass and drums quieter in B than in A.
         render_performances(
             [
@@ -130,26 +246,29 @@ def save_package(
         )
         print("Checking the timing and pitch of both renders against the recording...")
         evaluation, evidence = _evaluate(source, stage, references, before, after)
+        origins = {item.stem: item.after for item in references}
+        repeats = check_riffs(riffs["riffs"], after, origins, evidence) if evidence else riffs["riffs"]
         attempts: List[Dict[str, Any]] = []
         if corrections and evidence:
             after, attempts = correct_performance(
-                source, before, after, evidence, stage, sample_rate, wav, allow_pitch=allow_pitch
+                source,
+                before,
+                after,
+                evidence,
+                stage,
+                sample_rate,
+                wav,
+                allow_pitch=allow_pitch,
+                takes=takes_to_check(repeats),
             )
         changed = {attempt["part"] for attempt in attempts if attempt["accepted"]}
         if changed:
             # The staged audio already plays the kept edits. Bring the measurements and parts into line.
-            evaluation, _ = _evaluate(source, stage, references, before, after)
-            played = {track.name: track for track in after.instruments}
-            tempo = float(after.get_tempo_changes()[1][0])
-            parts = {
-                name: (
-                    replay_result(part, played[part.instrument.name], tempo)
-                    if part.instrument.notes and part.instrument.name in changed
-                    else part
-                )
-                for name, part in parts.items()
-            }
+            evaluation, evidence = _evaluate(source, stage, references, before, after)
+            parts = _replay(parts, after, changed)
             riffs = riff_report(parts, after)
+            repeats = check_riffs(riffs["riffs"], after, origins, evidence)
+        riffs = {**riffs, "riffs": repeats}
 
         before.write(str(stage / "before.mid"))
         after.write(str(stage / "performance.mid"))
@@ -174,6 +293,7 @@ def save_package(
             comparison_order=["before", "performance"],
             corrections={"enabled": corrections, "attempts": attempts},
             evaluation=evaluation,
+            choices=choices,
         )
         for name, data in (("riffs", riffs), ("review", review)):
             (stage / f"{name}.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -184,20 +304,32 @@ def save_package(
             review["starts"],
             review["duration"],
         )
-        write_review_page(stage / "index.html", source.stem, review)
-        # Archive only the generated performance. The local source copy and any
-        # separately requested audio stems or sample banks stay out of the ZIP.
+        write_review_page(stage / "index.html", source.stem, review, repeats=repeats)
+        # Archive only the generated performance. The local source copy, its stems and any
+        # instrument made from them stay out of the ZIP.
         files = sorted(file for file in stage.rglob("*") if file.is_file())
         with ZipFile(stage / "package.zip", "x") as archive:
             for file in files:
                 compression = ZIP_STORED if file.suffix == ".mp3" else ZIP_DEFLATED
                 archive.write(file, file.relative_to(stage).as_posix(), compress_type=compression)
         transcode_source(source, stage / "source.mp3")
-        write_review_page(stage / "index.html", source.stem, review, local_source=True)
+        for item in references:
+            path = stage / "stems" / f"{item.stem}-source.mp3"
+            encode_audition(item.samples, item.rate, evidence[item.stem].level_db, path)
+        auditions = save_auditions(after, tried, evidence, stage / "sounds")
+        if check is not None and source_sounds:
+            print("Building local sounds from this recording...")
+            auditions += _save_source_sounds(stage, after, references, evidence, check)
+        write_review_page(
+            stage / "index.html", source.stem, review, repeats=repeats, local_source=True, auditions=auditions
+        )
         _publish(stage, target, overwrite)
     if attempts:
         kept = sum(attempt["accepted"] for attempt in attempts)
         print(f"Kept {kept} of {len(attempts)} corrections tested against the recording")
+    for name, stem in evaluation.get("stems", {}).items():
+        if stem["status"] == "ambiguous":
+            print(f"Cannot judge the {name} stem. {'. '.join(stem['notes'])}")
     for issue in evaluation["issues"]:
         print(f"Check {issue['part']} at {issue['start']:.1f}s — {issue['reason']}")
     print(f"Saved {len(events)} notes at {bpm:g} BPM. Listen at {target / 'index.html'}")

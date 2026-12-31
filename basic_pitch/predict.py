@@ -215,6 +215,18 @@ def main() -> None:
         "that bring playback closer to the recording.",
     )
     parser.add_argument(
+        "--no-sound-matching",
+        action="store_true",
+        help="Keep the arranged voice and drum kit. By default, --performance-package plays them with the General MIDI "
+        "sounds closest to their stems.",
+    )
+    parser.add_argument(
+        "--source-sounds",
+        action="store_true",
+        help="Also build a local synthetic voice and a drum kit from this recording. They stay out of the ZIP. "
+        "Requires --performance-package.",
+    )
+    parser.add_argument(
         "--render-mp3",
         action="store_true",
         help="Render the performance MIDI with FluidSynth and FFmpeg. Requires --performance.",
@@ -306,8 +318,9 @@ def main() -> None:
         args.performance = True
         if args.model_serialization is None and args.model_path is None and ONNX_PRESENT:
             args.model_serialization = "onnx"
-    if args.no_corrections and not args.performance_package:
-        parser.error("--no-corrections requires --performance-package")
+    for option in ("no_corrections", "no_sound_matching", "source_sounds"):
+        if getattr(args, option) and not args.performance_package:
+            parser.error(f"--{option.replace('_', '-')} requires --performance-package")
     if args.render_mp3 and not args.performance:
         parser.error("--render-mp3 requires --performance")
     if args.performance and not args.stems_dir:
@@ -404,6 +417,8 @@ def main() -> None:
                 render_mp3=args.render_mp3,
                 performance_package=args.performance_package,
                 corrections=not args.no_corrections,
+                match_sounds=not args.no_sound_matching,
+                source_sounds=args.source_sounds,
             )
         else:
             predict_and_save(

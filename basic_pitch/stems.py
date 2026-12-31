@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, replace
 import json
 import os
 import pathlib
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import librosa
 import numpy as np
@@ -65,6 +65,9 @@ from basic_pitch.sound_events import (
     save_sound_events,
     sound_events_to_instrument,
 )
+
+if TYPE_CHECKING:
+    from basic_pitch.performance_stems import StemReference
 
 DEFAULT_DEMUCS_MODEL = "htdemucs"
 DEFAULT_STEM_FLOOR_DB = -44.0
@@ -498,7 +501,7 @@ def predict_multitrack(
     refine_picking: bool = False,
     performance: bool = False,
     on_first_pass: Optional[Callable[[pretty_midi.PrettyMIDI], None]] = None,
-    on_reference: Optional[Callable[[str, np.ndarray, int], None]] = None,
+    on_reference: Optional[Callable[["StemReference"], None]] = None,
 ) -> Tuple[Dict[str, StemTranscriptionResult], pretty_midi.PrettyMIDI]:
     """Separate an audio mix into stems and transcribe them into a multi-track MIDI.
 
@@ -529,8 +532,8 @@ def predict_multitrack(
             glides, bass, percussion and transitions for high-resolution General MIDI playback.
         on_first_pass: In performance mode, receive a snapshot before melodic arrangement
             with the same refined bass and drums as the final mix.
-        on_reference: Receive comparable melodic stems (track name, mono audio, rate)
-            in performance mode. The callback must treat the samples as read-only.
+        on_reference: In performance mode, receive every separated stem with the names of the tracks
+            made from it. The callback must treat the samples as read-only.
 
     Returns:
         Tuple of ``(results_by_stem, merged_multitrack_midi)``. Detected sounds are included under their label.
@@ -760,6 +763,7 @@ def predict_multitrack(
             protected.add("piano")
         if sound_events:
             protected.add(SOUND_STEM)
+        routes: Dict[str, Dict[str, Dict[str, pretty_midi.Instrument]]] = {}
         changes = arrange(
             {name: result.instrument for name, result in results.items()},
             stems_audio,
@@ -767,34 +771,50 @@ def predict_multitrack(
             resolved_tempo,
             protected,
             tune_strength=auto_tune_strength,
+            routes=routes,
         )
+        # Both renders share one inference, tempo, rhythm section and sound detections.
+        first = {
+            name: replace(part, instrument=changes[name]) if name in ("bass", "drums") and name in changes else part
+            for name, part in results.items()
+        }
         if on_first_pass is not None:
             from copy import deepcopy
 
-            # Both renders share one inference, tempo, rhythm section and sound detections.
-            first = [
-                replace(part, instrument=changes[name]) if name in ("bass", "drums") and name in changes else part
-                for name, part in results.items()
-            ]
-            on_first_pass(deepcopy(merge_stem_instruments(first, resolved_tempo, resolution=resolution)))
+            on_first_pass(deepcopy(merge_stem_instruments(list(first.values()), resolved_tempo, resolution=resolution)))
         if on_reference is not None:
-            # Exclude reassigned effects and parts split across instruments.
-            # Comparing a residual line to the whole stem would report false gaps.
-            # The guitar keeps its name when its swells or ringing notes move to a new track.
-            split = {"guitar"} if any(name.startswith(("resonance", "ringing")) for name in changes) else set()
-            for key in ("vocals", "guitar", "piano"):
-                if key not in stems_audio or key not in results or key in protected | split:
-                    continue
-                original = results[key].instrument
-                final = changes.get(key, original)
-                if original.notes and final.notes and original.name == final.name:
-                    on_reference(original.name, stems_audio[key], stems_sr)
+            for reference in _references(stems_audio, stems_sr, first, changes, routes):
+                on_reference(reference)
         for name, part in changes.items():
             result = results.get(name, StemTranscriptionResult(name, part, [], tonality=tonality))
             results[name] = replay_result(result, part, resolved_tempo)
             print(f"Performance: {part.name} ({len(results[name].note_events)} notes)")
     merged_midi = merge_stem_instruments(list(results.values()), midi_tempo=resolved_tempo, resolution=resolution)
     return results, merged_midi
+
+
+def _references(
+    stems: Mapping[str, npt.NDArray[np.float32]],
+    rate: int,
+    first: Mapping[str, StemTranscriptionResult],
+    changes: Mapping[str, pretty_midi.Instrument],
+    routes: Mapping[str, Mapping[str, Mapping[str, pretty_midi.Instrument]]],
+) -> List["StemReference"]:
+    """Record which stem each track came from, including effects and parts split between instruments."""
+    from basic_pitch.performance import source_stems
+    from basic_pitch.performance_stems import assign_stems
+
+    before = {name: result.instrument for name, result in first.items()}
+    sources: Dict[str, Tuple[str, ...]] = {}
+    for name in (*before, *changes):
+        if name in stems:
+            sources[name] = (name,)
+        elif name in changes:
+            sources[name] = source_stems(name)
+        else:
+            # A detected sound comes from its isolated clips, or from the stem it was found in.
+            sources[name] = tuple(dict.fromkeys(clip.stem for clip in first[name].effect_clips)) or (SOUND_STEM,)
+    return assign_stems(stems, rate, before, {**before, **changes}, sources, routes)
 
 
 def replay_result(result: StemTranscriptionResult, part: pretty_midi.Instrument, bpm: float) -> StemTranscriptionResult:
@@ -869,12 +889,18 @@ def predict_multitrack_and_save(
     render_mp3: bool = False,
     performance_package: bool = False,
     corrections: bool = True,
+    match_sounds: bool = True,
+    source_sounds: bool = False,
 ) -> None:
     """Save transcriptions. performance_package bundles an A/B review and implies performance and MP3.
 
     With corrections, the package keeps small timing and pitch edits that bring playback closer to
-    the recording. A tuning strength of zero leaves pitches alone.
+    the recording. A tuning strength of zero leaves pitches alone. With match_sounds, it plays the
+    voice and drums with the General MIDI sounds closest to their stems. source_sounds adds a local
+    folder of instruments made from this recording, which stays out of the ZIP.
     """
+    if source_sounds and not performance_package:
+        raise ValueError("Source sounds require a performance package")
     out_dir = pathlib.Path(output_directory)
     if performance_package:
         from basic_pitch.performance_package import check_destinations, save_package
@@ -906,11 +932,7 @@ def predict_multitrack_and_save(
         if not performance_package and (review_riffs or refine_riffs) and review_path.exists() and not overwrite:
             raise IOError(f"  🚨 {review_path} already exists and would be overwritten.")
         first_pass: List[pretty_midi.PrettyMIDI] = []
-        references: Dict[str, Tuple[np.ndarray, int]] = {}
-
-        def remember(name: str, samples: np.ndarray, rate: int) -> None:
-            references[name] = (samples, rate)
-
+        references: List["StemReference"] = []
         stem_results, merged_midi = predict_multitrack(
             pathlib.Path(audio_path),
             model_or_model_path=model,
@@ -934,7 +956,7 @@ def predict_multitrack_and_save(
             refine_picking=refine_picking,
             performance=performance,
             on_first_pass=first_pass.append if performance_package else None,
-            on_reference=remember if performance_package else None,
+            on_reference=references.append if performance_package else None,
         )
 
         if save_midi and not performance_package:
@@ -967,6 +989,8 @@ def predict_multitrack_and_save(
                 references=references,
                 corrections=corrections,
                 allow_pitch=auto_tune_strength != 0,
+                match_sounds=match_sounds,
+                source_sounds=source_sounds,
             )
             continue
 
