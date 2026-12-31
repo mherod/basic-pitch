@@ -17,7 +17,7 @@
 
 """Demucs stem separation and multi-track MIDI transcription pipeline."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 import pathlib
@@ -35,6 +35,7 @@ from basic_pitch.commandline_printing import (
 )
 from basic_pitch.constants import AUDIO_SAMPLE_RATE, CONTOURS_BINS_PER_SEMITONE
 from basic_pitch.drums import DrumTranscriptionConfig, transcribe_drums_audio
+from basic_pitch.piano_loop import PianoLoop, review_piano_loop
 from basic_pitch.reattacks import check_drum_tempo, join_reattacks
 from basic_pitch.riff_review import RiffReview, review_repeats
 from basic_pitch.riffs import find_riffs
@@ -187,6 +188,7 @@ class StemTranscriptionResult:
     model_output: Optional[Dict[str, np.ndarray]] = None
     riffs: Tuple[RiffReview, ...] = ()
     tonality: Optional[Tonality] = None
+    piano_loop: Optional[PianoLoop] = None
 
 
 def resolve_demucs_device(requested_device: str = "auto") -> str:
@@ -365,6 +367,54 @@ def remove_sound_from_result(
     )
 
 
+def _review_piano(
+    result: StemTranscriptionResult,
+    audio: np.ndarray,
+    profile: StemProfile,
+    minimum_rms: Optional[float],
+    tempo: float,
+    refine: bool,
+) -> None:
+    """Review attacks from the original, gated piano predictions, preserving all existing MIDI events."""
+    if result.model_output is None:
+        return
+    gated = infer.apply_rms_gate(result.model_output, audio, profile.rms_gate_db, minimum_rms=minimum_rms)
+    loop = review_piano_loop(
+        result.note_events,
+        audio,
+        gated,
+        tempo,
+        refine=refine,
+        onset_threshold=profile.onset_threshold,
+        frame_threshold=profile.frame_threshold,
+        minimum_note_length_ms=profile.minimum_note_length_ms,
+    )
+    if loop is None:
+        return
+
+    additions: List[infer.NoteEvent] = []
+    checks = []
+    wheel = sorted(result.instrument.pitch_bends, key=lambda b: b.time)
+    for check in loop.checks:
+        if check.applied:
+            # A new note would inherit the channel's wheel. Leave it for review
+            # if there is a bend in progress or one starts during the note.
+            held = next((b.pitch for b in reversed(wheel) if b.time <= check.start), 0)
+            if held or any(b.pitch and check.start < b.time < check.end for b in wheel):
+                check = replace(check, applied=False)
+            else:
+                additions.append((check.start, check.end, check.pitch, check.onset, None))
+        checks.append(check)
+    result.piano_loop = replace(loop, track=result.instrument.name, checks=tuple(checks))
+    if additions:
+        if profile.use_audio_velocity:
+            additions = infer.apply_audio_velocity(additions, audio)
+        result.note_events.extend(additions)
+        result.instrument.notes.extend(infer.note_events_to_midi(additions).instruments[0].notes)
+        result.instrument.notes.sort(key=lambda n: (n.start, n.pitch))
+        print(f"Restored {len(additions)} locally supported attacks across {len(loop.starts)} piano loops")
+
+
 def predict_multitrack(
     audio_path: Union[pathlib.Path, str],
     model_or_model_path: Union[Model, pathlib.Path, str] = ICASSP_2022_MODEL_PATH,
@@ -407,7 +457,7 @@ def predict_multitrack(
         sound_event_model: Optional loaded model for ``sound_labels``. Loaded on demand when omitted.
         auto_tune_strength: Optional pitch stabilisation for monophonic stems, from 0 (off) to 1.
         review_riffs: Group similar passages and expose discrepancies on each melodic result.
-        refine_riffs: Correct short pitch errors only if repeats and local audio agree. Implies review.
+        refine_riffs: Correct short pitch errors and recover piano attacks when repeats and local audio agree.
         stem_floor_db: Minimum melodic level in dB relative to the strongest stem. None disables this floor.
         refine_reattacks: Join false retriggers inside a measured pulse on polyphonic stems.
 
@@ -576,6 +626,11 @@ def predict_multitrack(
             if stems_sr != AUDIO_SAMPLE_RATE:
                 audio = librosa.resample(audio, orig_sr=stems_sr, target_sr=AUDIO_SAMPLE_RATE)
         reviewed, result.riffs = review_repeats(result.note_events, riffs, result.instrument.name, mono, audio)
+        if name == "piano" and stem_profile is not None and not mono:
+            piano = stems_audio[name]
+            if stems_sr != AUDIO_SAMPLE_RATE:
+                piano = librosa.resample(piano, orig_sr=stems_sr, target_sr=AUDIO_SAMPLE_RATE)
+            _review_piano(result, piano, stem_profile, minimum_rms, resolved_tempo, refine_riffs)
         if any(v.applied for group in result.riffs for v in group.variations):
             result.note_events = reviewed
             result.instrument = infer.note_events_to_midi(
@@ -661,6 +716,9 @@ def predict_multitrack_and_save(
             groups = [asdict(group) for result in stem_results.values() for group in result.riffs]
             tuning = next((r.tonality for r in stem_results.values() if r.tonality), None)
             review = dict(riffs=groups, bpm=float(merged_midi.get_tempo_changes()[1][0]))
+            piano = stem_results.get("piano")
+            if piano is not None and piano.piano_loop is not None:
+                review["piano_loop"] = asdict(piano.piano_loop)
             if tuning:
                 review.update(key=tuning.key, tuning_cents=tuning.tuning_cents)
             review_path.write_text(json.dumps(review, indent=2) + "\n", encoding="utf-8")

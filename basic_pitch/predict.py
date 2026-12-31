@@ -178,7 +178,7 @@ def main() -> None:
     parser.add_argument(
         "--refine-riffs",
         action="store_true",
-        help="Correct short pitch errors supported by other repeats and the local audio. Includes --review-riffs.",
+        help="Use repeats and local audio to correct pitches and recover piano attacks. Includes --review-riffs.",
     )
     parser.add_argument(
         "--auto-tune",

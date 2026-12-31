@@ -163,8 +163,8 @@ All upstream flags remain unchanged. This fork adds:
 | `--auto-tempo` | flag | `False`\* | Estimate BPM automatically via `librosa.beat.beat_track`. (\*Enabled automatically in multi-track mode unless `--midi-tempo` is explicitly set.) |
 | `--auto-tune` | flag | off | Estimate the mix tuning and key, then gently steady pitch bends on monophonic stems. Requires `--separate-stems` or `--stems-dir`. |
 | `--tune-strength` | 0–1 | 0.45 with auto-tune | Set the amount directly. Zero disables correction. |
-| `--review-riffs` | flag | off | Write a separate `<name>_riffs.json` file with repeat locations and pitch differences. |
-| `--refine-riffs` | flag | off | Also repair short pitch errors when other copies and the isolated recording agree. Includes `--review-riffs`. |
+| `--review-riffs` | flag | off | Write repeat locations, pitch differences and piano loop checks to `<name>_riffs.json`. |
+| `--refine-riffs` | flag | off | Correct short pitch errors and recover piano attacks when other copies and the local recording agree. Includes `--review-riffs`. |
 | `--stem-floor-db` | dB ≤ 0 | `-44` | Suppress melodic leakage relative to the strongest stem in multitrack mode. |
 | `--no-stem-floor` | flag | off | Use only the individual stem gates, as in previous versions. |
 | `--refine-reattacks` | flag | off | Check the automatic tempo against the drums and join false same-key attacks within a pulse on polyphonic stems. |
@@ -229,9 +229,27 @@ Two copies allow comparison. For pitch checks on vocals and bass, at least two *
 agree at the same point in the phrase. `--refine-riffs` checks short harmonic jumps against the isolated
 waveform. Changes of one or two semitones require three other copies and a stronger periodic signal
 at the proposed pitch. Notes longer than 200 ms are left alone. The report records both the original pitch and the suggested
-pitch, the number of supporting copies and whether the decoder applied the correction. Chord tracks
-stay unchanged. In Python use `predict_multitrack(..., review_riffs=True)` or `refine_riffs=True`,
+pitch, the number of supporting copies and whether the decoder applied the correction.
+In Python use `predict_multitrack(..., review_riffs=True)` or `refine_riffs=True`,
 then inspect each result's `riffs` attribute.
+
+#### Check a repeating piano part
+
+Supply a `piano.wav` stem or use `--separate-stems --demucs-model htdemucs_6s`.
+For a steady loop the detector compares the piano waveform across the recording at intervals of
+8, 16, 32 and 64 beats. This lets it distinguish alternating halves of a longer phrase.
+It needs at least eight full passes. A key struck at the same point in at least 85% of the
+passes counts as an anchor. Each pass gets one vote per anchor.
+
+`--review-riffs` leaves the MIDI unchanged. When the detector finds a loop, the optional
+`piano_loop` field in the JSON and on the piano result lists the starts, anchors and possible
+missed attacks. Each check gives the number of supporting passes, local waveform similarity,
+onset strength and whether the decoder added the note.
+
+`--refine-riffs` requires an onset and sustained pitch evidence in the target pass, a matching
+fundamental frequency and a median waveform similarity of at least 0.85 to the supporting passes.
+The local recording determines timing and duration. The decoder leaves existing piano notes
+untouched and skips additions that would overlap the same key or pick up a pitch bend.
 
 ### Fork Programmatic API
 
