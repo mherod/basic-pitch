@@ -93,6 +93,22 @@ def _family(bands: np.ndarray) -> Tuple[int, ...]:
     return ()
 
 
+def _snare_decay(clip: np.ndarray, bands: np.ndarray, sample_rate: int) -> bool:
+    """A resonant snare can resemble pitched percussion until the wires rattle."""
+    body, mid = bands[1:3]
+    if body < mid + 10:
+        return False
+    # Ignore the initial click. Test both energy and spectral spread, so a
+    # ringing partial on its own cannot count as sustained broadband noise.
+    tail = clip[round(0.040 * sample_rate) :]
+    freq = np.fft.rfftfreq(len(tail), 1 / sample_rate)
+    power = np.abs(np.fft.rfft(tail * np.hanning(len(tail)))) ** 2
+    noise = power[(freq >= 1550) & (freq < 10000)]
+    # Normalize for FFT length before comparing the decay with the full hit.
+    level = 10 * np.log10(noise.sum() * (len(clip) / len(tail)) ** 2 + 1e-12)
+    return bool(level > body - 26 and np.median(noise) > 0.25 * np.mean(noise))
+
+
 def _repetitions(clips: List[np.ndarray], features: List[np.ndarray], sample_rate: int) -> List[int]:
     """Check phase agreement with examples near the median spectrum, allowing attack jitter."""
     if len(clips) < 6:
@@ -193,6 +209,12 @@ def perform_drums(
     recognized: Dict[int, Tuple[int, ...]] = {}
     for family, indices in groups.items():
         matched = _repetitions([clips[i] for i in indices], [features[i] for i in indices], sample_rate)
+        # Require agreement across matching waveforms. One coincident hat
+        # should not change the voice of an entire pitched drum part.
+        if family == (_HIGH_MID_TOM, _COWBELL) and matched:
+            hits = [indices[j] for j in matched]
+            if sum(_snare_decay(clips[i], features[i], sample_rate) for i in hits) >= 0.8 * len(hits):
+                family = (GM_SNARE,)
         for j in matched:
             recognized[indices[j]] = family
     if len(set(recognized.values())) < 2 or len(recognized) < 0.5 * len(strong):

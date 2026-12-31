@@ -94,9 +94,15 @@ gentle tuning, repeated phrase checks, reattack, picking and rhythm refinement. 
   duplicate drum labels, delayed kick attacks and fast snare builds.
 - Repeated smooth pitch sweeps in the vocal stem can become a separate synth lead.
   The fork uses the measured pitch curve and the gaps between attacks. Where deep bass
-  dominates, the isolated bass envelope controls note starts and releases.
+  dominates, the isolated bass envelope controls note starts and releases. For a
+  nearly pure bass tone in the octave above, the fork uses the low register of the
+  GM ocarina to keep the bass soft while preserving its notes and bends.
 - Changes in the noise spectrum and the rate of repeated pulses can produce separate
   effects tracks. Instrument choices are estimates. Check these tracks by ear.
+- When swelling low notes dominate the guitar stem, the fork groups their harmonics
+  into a low-brass part. It also checks the other stem for recurring horn slides and
+  rising sirens. Each effect gets its own pitch bends. If `--detect-sound airhorn`
+  already found horns, the fork skips automatic horn detection.
 - MIDI uses 960 ticks per quarter note. Lead and effect tracks specify a ±12 semitone wheel
   using MIDI RPN 0. If your DAW ignores those messages, set those tracks to ±12 manually.
   The sub-bass uses ±2.

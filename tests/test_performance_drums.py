@@ -103,3 +103,22 @@ def test_trim_overlapping_hats_preserves_other_keys_and_input() -> None:
     assert trim_drum_tails(result) is result
     part.is_drum = False
     assert trim_drum_tails(part) is part
+
+
+@pytest.mark.parametrize("noise_decay", [16.0, 125.0])
+def test_snare_rattle_distinguishes_resonant_snares_from_pitched_percussion(noise_decay: float) -> None:
+    rate = 22050
+    source, audio = _loop(rate, 120)
+    t = np.arange(round(0.085 * rate)) / rate
+    tone = np.sin(2 * np.pi * 185 * t) * np.exp(-28 * t)
+    noise = np.random.default_rng(22).normal(size=len(t))
+    # Equally bright attacks with different decays. Include one opposite
+    # example so an isolated open hat cannot switch the whole part.
+    for i in range(12):
+        start = round((0.677 + 1.5 * i) * rate)
+        decay = (125.0 if noise_decay < 30 else 16.0) if i == 0 else noise_decay
+        audio[start : start + len(t)] = tone + 0.27 * noise * np.exp(-decay * t)
+    result = perform_drums(source, audio, rate, 120)
+    for i in range(1, 12):
+        pitches = sorted(n.pitch for n in result.notes if abs(n.start - (0.677 + 1.5 * i)) < 0.02)
+        assert pitches == ([38] if noise_decay < 30 else [48, 56])
