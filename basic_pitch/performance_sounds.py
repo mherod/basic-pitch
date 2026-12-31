@@ -55,12 +55,15 @@ class MixCheck:
     """Compare full mixes with the recording, decoded once."""
 
     def __init__(self, source: Path) -> None:
-        self.ref = ev._features(ev._decode(source))
+        self.wave = ev._decode(source)
+        self.ref = ev._features(self.wave)
+
+    def listen(self, midi: Midi, fonts: Sequence[Path] = ()) -> ev._Features:
+        wave = stems.resample(play_tracks(midi, midi.instruments, RATE, fonts), RATE, ev._RATE)
+        return ev._features(wave, len(self.ref.active))
 
     def measure(self, midi: Midi, fonts: Sequence[Path] = ()) -> Dict[str, Any]:
-        count = len(self.ref.active)
-        wave = stems.resample(play_tracks(midi, midi.instruments, RATE, fonts), RATE, ev._RATE)
-        return ev._measure(self.ref, ev._features(wave, count), 0, count)
+        return ev._measure(self.ref, self.listen(midi, fonts), 0, len(self.ref.active))
 
 
 def _harm(old: Mapping[str, Any], new: Mapping[str, Any], tolerance: float = 0.01) -> Optional[str]:

@@ -127,6 +127,13 @@ def _choices(choices: Mapping[str, Any], auditions: Sequence[Mapping[str, str]])
                 f"<tr><th scope='row'>{escape(stem.capitalize())} · {escape(trial['route'])}</th>"
                 f"<td>{escape(trial['reason'])}</td><td>{status}</td></tr>"
             )
+    for edit in choices.get("edits", []):
+        parts = [f"{edit[key]} {key}" for key in ("added", "removed", "changed") if edit.get(key)]
+        rows.append(
+            f"<tr><th scope='row'>{escape(edit['track'])} · {escape(edit['edit'])}</th>"
+            f"<td>{escape(edit['reason'])}. {', '.join(parts)}</td>"
+            f"<td>{'Kept' if edit['accepted'] else 'Not used'}</td></tr>"
+        )
     for stem, choice in choices.get("sounds", {}).items():
         for trial in choice["trials"]:
             status = "Chosen" if trial["chosen"] else "Not used"
@@ -142,7 +149,7 @@ def _choices(choices: Mapping[str, Any], auditions: Sequence[Mapping[str, str]])
         listen = f"<h3>Hear the other sounds</h3>{listen}"
     return f"""
 <details class="corrections cues">
-<summary>Parts and sounds chosen by comparing each with its stem</summary>
+<summary>Parts, hits and sounds chosen by comparing each with its stem</summary>
 <p>Measurements narrow these down. Your ears decide.</p>
 {table}{listen}
 </details>"""

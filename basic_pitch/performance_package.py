@@ -35,6 +35,7 @@ from basic_pitch.performance_stems import (
     renamed,
 )
 from basic_pitch.performance_takes import check_riffs, takes_to_check
+from basic_pitch.performance_trials import try_edits
 from basic_pitch.sound_events import SoundEvent, save_sound_events
 from basic_pitch.stems import StemTranscriptionResult, replay_result, riff_report
 
@@ -230,6 +231,10 @@ def save_package(
         check = MixCheck(source) if references else None
         if check is not None:
             after, parts, references, choices["routes"] = _route(after, parts, references, check)
+        if check is not None and corrections:
+            print("Looking for lost attacks and uneven drum hits...")
+            after, references, choices["edits"] = try_edits(after, references, check)
+            parts = _replay(parts, after, [edit["track"] for edit in choices["edits"] if edit["accepted"]])
         if check is not None and match_sounds:
             print("Comparing voice and drum sounds with their stems...")
             after, choices["sounds"], tried = choose_sounds(after, references, check)
