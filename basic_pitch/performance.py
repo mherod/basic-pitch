@@ -27,6 +27,7 @@ from basic_pitch.performance_texture import perform_texture
 from basic_pitch.performance_timbre import perform_noise, perform_other
 from basic_pitch.performance_vocal_fx import perform_vocal_fx
 from basic_pitch.performance_voice import connect_voice
+from basic_pitch.silent_breaks import clear_breaks, find_breaks
 from basic_pitch.stem_identity import StemContent, separate_identities
 
 RESOLUTION = 960
@@ -321,4 +322,16 @@ def arrange(
             changes["guitar"] = plucks
     for key, part in reduced.items():
         changes.setdefault(key, part)
+
+    # A loop review can add a note because every other repeat has it. A break in this one wins.
+    size = max((len(wave) for wave in audio.values()), default=0)
+    breaks = find_breaks(sum((np.pad(w, (0, size - len(w))) for w in audio.values()), np.zeros(size)), sample_rate)
+    if breaks:
+        cleared = {id(part): clear_breaks(part, breaks) for part in {**tracks, **changes}.values()}
+        for key, part in {**tracks, **changes}.items():
+            if cleared[id(part)] is not part:
+                changes[key] = cleared[id(part)]
+        for options in (routes or {}).values():
+            for route, parts in options.items():
+                options[route] = {k: cleared.get(id(p)) or clear_breaks(p, breaks) for k, p in parts.items()}
     return changes
