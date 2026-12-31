@@ -260,7 +260,7 @@ def main() -> None:
         "--stems-dir",
         type=str,
         default=None,
-        help="Reuse pre-separated <stem>.wav files from this directory instead of running Demucs.",
+        help="Reuse pre-separated <stem>.wav or <stem>.flac files from this directory instead of running Demucs.",
     )
     parser.add_argument(
         "--save-stems",

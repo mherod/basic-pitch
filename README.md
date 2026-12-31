@@ -97,6 +97,8 @@ The same folder contains
   repeated phrase and `review.json` with audio measurements, the routes and
   sounds that were tried, tested corrections, listening cues, track changes,
   short high notes and overlaps
+- `probes.json`, a list of [every check and edit](#run-every-check-from-one-command)
+  with its scores and the reason it was kept or refused
 - `package.zip` with the offline player, MIDI, renders and reports. Extract the
   whole archive before opening the page. The ZIP player offers just A and B.
   Both use only the transcribed MIDI.
@@ -108,10 +110,12 @@ Some files stay on your computer and never go into the ZIP.
 - `stems/<stem>-source.mp3` holds each separated stem.
 - `sounds/` holds the other voices and drum kits that were tried, and any
   [sounds made from the recording](#build-local-sounds-from-the-recording).
+- `mixer/` is a page that [plays original stems with the MIDI](#mix-original-stems-with-the-midi).
 
 The command prefers the bundled ONNX model when available. You can override it
-with `--model-path` or `--model-serialization`. Use `--stems-dir` to reuse stems,
-`--sonify-midi` to include a WAV, or `--overwrite` to refresh an existing package.
+with `--model-path` or `--model-serialization`. Use `--stems-dir` to reuse stems
+saved as WAV or FLAC, `--sonify-midi` to include a WAV, or `--overwrite` to
+refresh an existing package.
 A refresh removes files from the previous run that the new one no longer creates,
 such as the MIDI for a track that has gone. It keeps files you added and any of
 those old files you have edited. Local files such as `sounds/` also stay until
@@ -121,6 +125,45 @@ In Python, pass `performance_package=True` to `predict_multitrack_and_save`. For
 custom comparison, `predict_multitrack(..., performance=True, on_first_pass=callback)`
 passes an independent PrettyMIDI snapshot to your callback before returning the
 final arrangement.
+
+### Run every check from one command
+
+`--performance-package` runs every check without questions and works on any song.
+Tempo, repeats, the owner of each part and all thresholds come from the audio. The
+second command reuses stems, so it skips separation.
+
+```bash
+basic-pitch --performance-package --source-sounds out song.webm
+basic-pitch --performance-package --source-sounds --overwrite --stems-dir stems out song.webm
+```
+
+`probes.json` lists each check, also one that found nothing. Its `outcome` is `kept`, `refused`, `nothing proposed` or `not run`. Each proposal
+names its tracks and the reason for the result, with scores for the part alone and
+in the full mix. A part that failed alone was never tried in the mix, so it has no
+mix scores. `studies.tempo` holds the evidence for the tempo.
+
+```bash
+jq -r '.probes[] | [.outcome, .probe] | @tsv' out/song_basic_pitch/probes.json
+```
+
+[Performance probes](docs/performance-probes.md) describes every check, its tests
+and what is still missing.
+
+### Mix original stems with the MIDI
+
+Open `mixer/index.html` in the package, or use its link on the review page. It
+starts with the original vocals over the MIDI band. You can switch each part
+between the original stem, its MIDI and any sound made from the recording while
+the song plays. There are buttons for solo and mute, a fader for each part, and
+presets for common mixes. **Save WAV** exports what you hear.
+
+A part plays one source at a time, so the MIDI voice is gone when the original one
+plays. The band is a render of its own without any vocal track. All the stems share
+one gain, set so that the recorded band is as loud as the MIDI band, and the MIDI
+parts keep their levels. The singer therefore keeps their distance from the band.
+`balance.json` has the measured levels.
+
+The page needs no server or network. It contains the recording, so keep it private.
 
 ### Check playback against the recording
 
@@ -205,8 +248,15 @@ chosen by comparing each with its stem**.
   MIDI voices: Voice Oohs, Choir Aahs, Synth Choir and Lead 6.
 - **The drums** keep every hit where it was, on channel 10. The package compares
   the Standard, Room, Power, Electronic and TR-808 kits, similar sounds within
-  each kit, and the velocity of each hit. The kits other than Standard are common
-  extensions of General MIDI. A player without them uses its standard kit.
+  each kit, and the velocity of each hit. Every kit first gets the level of the
+  drum stem, since a louder part can look better timed than it is. The kits other
+  than Standard are common extensions of General MIDI. A player without them uses
+  its standard kit.
+- **Bowed lines** can move between stems. They get one string sound on every stem
+  that they cross.
+
+A sound tagging model listens to the vocal stem first. Without clear singing, the
+package does not choose or build a voice for it.
 
 These measurements narrow down the choice. They cannot tell you which one you
 will like, so the page can play each alternative at the same loudness. Add
@@ -221,12 +271,48 @@ recording than General MIDI allows.
   filtered noise adds breath and consonants. It contains no recorded audio and
   cannot sing words.
 - The drum kit holds a few short hits sampled from the drum stem. MIDI triggers
-  every hit. The stem itself never plays underneath.
+  every hit. The stem itself never plays underneath. If the samples speak a few
+  milliseconds early or late, `source-sounds.mid` moves its hits to match.
 
 Both are in `sounds/source-sounds.sf2`, with `source-sounds.mid` to play them and
 their measurements in `report.json`. Keep the kit private unless you have the
 right to share the recording. The files in the ZIP and the main performance do not
 depend on either sound.
+
+### Recover notes and settle drum hits
+
+Separation loses notes, and a note decoder can split them, move them or put them in
+the wrong octave. The package proposes an edit for each of these and plays it. An
+edit stays only if the part comes closer to its stem and the full mix is no further
+from the recording. When edits to several parts agree only with each other, they
+are also tried together.
+
+| Edit | What it changes |
+| --- | --- |
+| Joined pulses | Joins the pieces of one bass swell, and starts a note again only at a new attack. |
+| Octave of the melody | Moves sung and bass phrases that are an octave from the melody. A strong overtone alone is no reason to move. |
+| Struck notes | Starts picked and struck notes at the attacks in their stem, and allows for the delay of their sound. |
+| Recovered attacks | Restores repeated picks that moved to another stem or became quieter. It never adds notes to a singer. |
+| Second voice | Gives a held harmony its own track when the overtones of the lead cannot explain it. |
+| Siren in one line, Shots and echoes | Plays a long or falling effect as one bent note. |
+| Struck kicks, Hats under kicks | Removes kicks without an attack and adds hits hidden under others. |
+| Hit times, Matching hits | Follows the timing of each drum, and gives hits with the same sound the same label. |
+| Repeated fills, Fading hits | Rebuilds a faint fill from its clear copies, and follows a fade. |
+| Kick tails, Reversed hits | Adds the ring of a tuned kick, and hits that swell into a beat. |
+
+Before these edits, the package measures the tempo over the whole song. It checks
+half and double time against the snares and writes lasting tempo changes to the
+MIDI files. It plays bass slides as pitch bends, and keeps short full breaks
+silent even when the other repeats play there. Each saved MIDI file is read back to
+check its channels, bend ranges and overlapping notes.
+
+#### Play rock guitars
+
+General MIDI has several electric guitars. With `--render-style rock` the package
+also tries muted picks, driven guitars on both sides for held chords, and a picked
+bass. The notes stay the same. A new sound is used only if its tone is closer to
+the stem and the full mix is no further away, so the package can keep the acoustic
+guitar or the round bass. Nothing guesses the genre.
 
 ### Correct passages that measure better
 
@@ -247,8 +333,8 @@ corrected performance. The player lists each attempt under **Correction pass**,
 and `corrections` in `review.json` gives the measurements and the reason it was
 kept or rejected. Rejected edits are not included in any export.
 
-Use `--no-corrections` to keep the arrangement as it is, or `--tune-strength 0`
-to allow timing edits only. In Python, pass `corrections=False` to
+Use `--no-corrections` to skip these and the edits to notes and drum hits above,
+or `--tune-strength 0` to correct only the timing of passages. In Python, pass `corrections=False` to
 `predict_multitrack_and_save`.
 
 ### Render a General MIDI performance
@@ -444,11 +530,14 @@ All upstream flags remain unchanged. This fork adds:
 | `--separate-stems` | flag | `False` | Run Demucs stem separation and emit a multi-track Format 1 MIDI. |
 | `--demucs-model` | string (`htdemucs`, `htdemucs_ft`, `htdemucs_6s`, ...) | `htdemucs` | Pretrained Demucs model used with `--separate-stems`. |
 | `--demucs-device` | `auto \| mps \| cuda \| cpu` | `auto` | PyTorch compute device for Demucs separation. |
-| `--stems-dir` | directory path | `None` | Reuse pre-separated `<stem>.wav` files instead of running Demucs. |
+| `--stems-dir` | directory path | `None` | Reuse pre-separated `<stem>.wav` or `<stem>.flac` files instead of running Demucs. |
 | `--save-stems` | flag | `False` | Save separated stereo stem WAVs to `<output_dir>/<name>_stems/`. |
 | `--save-stem-midis` | flag | `False` | Also save individual `<name>_<stem>_basic_pitch.mid` files. |
 | `--no-drums` | flag | `False` | Omit the GM Channel 10 drum track in multi-track mode. |
-| `--no-corrections` | flag | off | Skip the measured timing and pitch edits. Requires `--performance-package`. |
+| `--no-corrections` | flag | off | Skip every measured edit to notes and drum hits. Requires `--performance-package`. |
+| `--no-sound-matching` | flag | off | Keep the arranged voice and drum kit. Requires `--performance-package`. |
+| `--source-sounds` | flag | off | Also build a local voice and drum kit from the recording. Requires `--performance-package`. |
+| `--render-style` | `default`, `rock` | `default` | Also try electric guitars and a picked bass for the same notes. Requires `--performance-package`. |
 | `--detect-sound` | `airhorn`, `telephone`, `whinny` (repeatable) | none | Give each detected sound its own MIDI track. |
 | `--save-effect-samples` | flag | off | Export detected telephone and whinny clips with sampler MIDI, WAV, SFZ, SF2 and CSV files. |
 | `--refine-rhythm` | flag | off | Check automatic tempo against syncopated drums and collapse duplicate labels on recurring drum samples. |

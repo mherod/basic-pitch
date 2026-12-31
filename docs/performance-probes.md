@@ -1,0 +1,78 @@
+# Performance probes
+
+`--performance-package` compares a transcription with its recording, proposes edits and keeps the
+ones that measure closer. This page lists what it checks, how each check is tested and what is
+still missing. [The README](../README.md#run-every-check-from-one-command) has the commands.
+
+## How an edit is judged
+
+1. The edit is played with everything else from its stem and compared with that stem, only in the
+   passages that it changes.
+2. If it is closer, it is played in the full mix and compared with the recording.
+3. It stays if no mix measure falls clearly and their average does not fall.
+
+Each result goes into `probes.json`. Refused edits are in no export. The checks compare sound with
+sound, so they narrow the options down and a listener still has to agree.
+
+All thresholds are general. The code holds no song names, cue times or recordings, and the tests
+make their own sounds.
+
+## Coverage
+
+| Question | Module | Tests |
+| --- | --- | --- |
+| Is the tempo exact over the whole song, or half or double? | `tempo_review` | `test_tempo_review` |
+| Does the tempo change for good, and does each stem repeat on its own clock? | `tempo_map` | `test_tempo_map` |
+| Does anybody sing, and does a bowed line cross stems? | `stem_identity` | `test_stem_identity` |
+| Is a vocal slide sung or a synth? | `performance_sounds` | `test_performance_sounds` |
+| Is each part closer to its stem than before? | `performance_stems` | `test_performance_stems` |
+| Does each repeat follow the recording and its peers? | `performance_takes` | `test_performance_takes` |
+| Is a full break silent? | `silent_breaks` | `test_silent_breaks` |
+| Does the bass slide? | `performance_slides` | `test_performance_slides` |
+| Is one bass swell one note? | `performance_pulses` | `test_performance_pulses` |
+| Is a note in the octave of the melody? | `performance_register` | `test_performance_register` |
+| Is there a second voice, or only an overtone? | `performance_register` | `test_performance_register` |
+| Do struck notes start at the attacks, after the delay of their sound? | `performance_picks` | `test_performance_picks` |
+| Did a pick move to another stem or get masked? | `performance_attacks` | `test_performance_attacks` |
+| Is a siren or a falling shot one bent note? | `performance_gestures` | `test_performance_gestures` |
+| Is a kick a new attack, and is a hit hidden under another? | `performance_strikes` | `test_performance_strikes` |
+| Do hits with one sound share a label, a time and a level? | `performance_strikes` | `test_performance_strikes` |
+| Did a fill return at another level? | `drum_fills` | `test_drum_fills` |
+| Does a kick ring, or a hit swell into the beat? | `performance_rings` | `test_performance_rings` |
+| Which voice and kit are closest at the recorded level? | `performance_sounds` | `test_performance_sounds` |
+| Do sampled hits speak early or late? | `performance_sounds` | `test_performance_sounds` |
+| Do electric guitars or a picked bass suit the same notes? | `performance_trials` | `test_performance_trials` |
+| Is an edit closer alone and in the mix? | `performance_trials` | `test_performance_trials` |
+| Do saved files keep their channels and bend ranges? | `performance_file` | `test_performance_file` |
+| Does the mixer keep one clock and the recorded balance? | `performance_mixer` | `test_performance_mixer` |
+
+The mixer test opens the page in a headless Chromium browser when Playwright is installed. It plays
+every preset and compares an exported WAV with the sources. Without a browser, that test is skipped.
+
+## Tried and left out
+
+- **Removing overtones from guitar and piano.** Taking out quiet notes that match the overtones of
+  a lower note lowered the match in every combination that was tried.
+- **Setting the kit level by its attacks.** This made attacks line up better and moved pitch and
+  coverage further away. The loudness of the stem now sets the level, and attacks are reported.
+- **A picked bass for every rock part.** It is tried, but its tone was further from every bass stem
+  that was measured. The round bass stays unless the stem says otherwise.
+
+## Still missing
+
+- **Strokes with their own samples.** The package does not build sampled guitars, basses or strings,
+  or cut each stroke to its measured render time. General MIDI sets a limit on tone and timing.
+- **Alternate endings of a phrase.** Each attack is matched by its own sound, so a changed ending does
+  not copy the usual one. Whole endings are not tried in another order.
+- **Exposing a part by subtracting aligned repeats.** This is done for a repeated horn under a siren,
+  but not for a piano answer or a second bass articulation.
+- **Falling dub sounds under a long bass note.** A falling shot is found. A deep glide beneath it is
+  only followed when the bass stem holds it as a slide.
+- **Stereo.** Stems are compared in mono, so the left and right strokes of a doubled guitar are not
+  told apart. The mixer uses stereo stems when they are available.
+- **Hats that a snare covers.** A louder snare hides the evidence, so their timing is not corrected.
+- **Notes that two bowed tracks share.** Both can keep the same note where a line crosses stems.
+- **Unclear stems.** A stem that is mostly leakage is never used as evidence, so its part stays as it
+  was transcribed.
+- **Rolls and noise textures.** A bubble roll or filtered noise plays as the nearest General MIDI
+  effect, without a check of each impulse.
