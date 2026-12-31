@@ -72,7 +72,7 @@ def _differ(a: np.ndarray, b: np.ndarray, blocks: int) -> np.ndarray:
     return np.asarray(ndimage.binary_dilation(marked, iterations=10))
 
 
-def _verdict(old: _Scores, new: _Scores, whole: bool) -> Optional[str]:
+def _verdict(old: Mapping[str, Optional[float]], new: Mapping[str, Optional[float]], whole: bool) -> Optional[str]:
     """Say why a version is no better alone, or return None. A short passage needs a larger gain."""
     gain, loss = (0.002, 0.01) if whole else (0.01, 0.02)
     lost = {key for key, value in old.items() if value is not None and (new[key] or 0.0) < value - loss}
@@ -80,6 +80,12 @@ def _verdict(old: _Scores, new: _Scores, whole: bool) -> Optional[str]:
     # louder parts of the stem are still played.
     if "coverage" in lost and "loud" not in lost:
         lost.remove("coverage")
+    # Pitch counts only where both sound. A passage that was mostly silent had little to get wrong,
+    # so judge how much of it now sounds at a matching pitch.
+    if "pitch" in lost and (new["coverage"] or 0.0) > 2 * (old["coverage"] or 0.0):
+        matching = [(scores["coverage"] or 0.0) * (scores["pitch"] or 0.0) for scores in (old, new)]
+        if matching[1] > matching[0] + gain:
+            lost.remove("pitch")
     # The level and tone of each hit also depend on the kit, so allow them a little more.
     if "hits" in lost and (new["hits"] or 0.0) >= (old["hits"] or 0.0) - 2 * loss:
         lost.remove("hits")

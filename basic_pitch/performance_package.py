@@ -1,5 +1,6 @@
 """Export one portable listening session from a single performance transcription."""
 
+from copy import copy
 import json
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -39,6 +40,7 @@ from basic_pitch.performance_takes import check_riffs, takes_to_check
 from basic_pitch.performance_trials import try_edits
 from basic_pitch.sound_events import SoundEvent, save_sound_events
 from basic_pitch.stems import StemTranscriptionResult, replay_result, riff_report
+from basic_pitch.tempo_map import song_bpm
 
 _FOLDERS = (PurePosixPath("."), PurePosixPath("parts"), PurePosixPath("stems"))
 
@@ -106,7 +108,7 @@ def _replay(
 ) -> Dict[str, StemTranscriptionResult]:
     """Bring the results of changed tracks into line with the MIDI. Add a result for each new track."""
     played = {track.name: track for track in midi.instruments if track.name in set(names)}
-    tempo = float(midi.get_tempo_changes()[1][0])
+    tempo = song_bpm(midi)
     known = {part.instrument.name for part in parts.values()}
     parts = dict(parts)
     for name in played.keys() - known:
@@ -132,7 +134,7 @@ def _route(
 ) -> Tuple[pretty_midi.PrettyMIDI, Dict[str, StemTranscriptionResult], List[StemReference], Dict[str, Any]]:
     """Play the ways a stem can be split between tracks. Keep the closest."""
     parts = dict(parts)
-    tempo = float(midi.get_tempo_changes()[1][0])
+    tempo = song_bpm(midi)
     chosen: List[StemReference] = []
     report: Dict[str, Any] = {}
     for item in references:
@@ -289,12 +291,13 @@ def save_package(
         saved = {
             name: write_midi(midi, stage / name) for name, midi in (("before.mid", before), ("performance.mid", after))
         }
-        bpm = float(after.get_tempo_changes()[1][0])
+        bpm = song_bpm(after)
         for name, part in parts.items():
             if not part.instrument.notes:
                 continue
-            solo = pretty_midi.PrettyMIDI(initial_tempo=bpm, resolution=after.resolution)
-            solo.instruments.append(part.instrument)
+            # Each part keeps every tempo of the song, so that its bars line up with the full file.
+            solo = copy(after)
+            solo.instruments = [part.instrument]
             solo.write(str(stage / "parts" / f"{name}.mid"))
 
         # Export the played velocities and wheel ranges, including unmodified tracks.

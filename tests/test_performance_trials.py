@@ -13,7 +13,7 @@ from basic_pitch import performance_stems as stems
 from basic_pitch.performance_hits import RATE
 from basic_pitch.performance_page import _choices
 from basic_pitch.performance_stems import StemReference
-from basic_pitch.performance_trials import try_edits
+from basic_pitch.performance_trials import _verdict, try_edits
 from performance_synth import beat, fit, line, melody, play, song
 
 SECONDS = 18.0
@@ -134,6 +134,17 @@ def test_a_split_bass_pulse_becomes_one_note_that_swells() -> None:
     assert edit["accepted"] and edit["joined"] >= 2 * (len(beats) - 2)
     assert edit["stem"]["after"]["timing"] > edit["stem"]["before"]["timing"] + 0.1
     assert len(tracks["Bass"].notes) == len(split.notes) - edit["joined"]
+
+
+def test_new_sound_in_a_silent_passage_is_judged_by_how_much_of_it_matches() -> None:
+    old = {"timing": 0.2, "pitch": 0.44, "coverage": 0.14, "loud": 0.1}
+    fuller = {"timing": 0.6, "pitch": 0.37, "coverage": 0.71, "loud": 0.7}
+    assert _verdict(old, fuller, False) is None
+    wrong = {"timing": 0.6, "pitch": 0.08, "coverage": 0.71, "loud": 0.7}
+    assert _verdict(old, wrong, False) == "Lower pitch match against its stem"
+    # Where the part already sounded, a worse pitch is a worse pitch.
+    heard = {**old, "coverage": 0.6, "loud": 0.6}
+    assert _verdict(heard, fuller, False) == "Lower pitch match against its stem"
 
 
 def test_a_good_performance_is_not_touched() -> None:

@@ -14,6 +14,7 @@ from basic_pitch import performance_evaluation as ev
 from basic_pitch.performance import performance_events
 from basic_pitch.performance_stems import StemEvidence
 from basic_pitch.riffs import find_riffs
+from basic_pitch.tempo_map import song_bpm
 
 _JITTER = 3  # Takes start at a played note, which can be 30 ms from the recorded attack.
 
@@ -98,7 +99,7 @@ def check_riffs(
         for name in names:
             owners.setdefault(name, []).append(stem)
     result = [dict(group) for group in groups]
-    bpm = float(midi.get_tempo_changes()[1][0])
+    bpm = song_bpm(midi)
     for part in midi.instruments:
         if part.is_drum and part.name in owners:
             for riff in find_riffs(performance_events(part), bpm):
