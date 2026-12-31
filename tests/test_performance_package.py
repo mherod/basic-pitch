@@ -139,6 +139,23 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
     assert not list(tmp_path.glob(".basic-pitch-*"))
 
 
+@pytest.mark.parametrize("extracted", ["resonance", "ringing"])
+def test_split_guitar_is_not_compared_with_its_whole_stem(pipeline: Mock, extracted: str) -> None:
+    pipeline.separate.return_value = ({"guitar": np.zeros(22050)}, 22050)
+    for changes, comparisons in (({}, 1), ({extracted: _part("Extracted", 67)}, 0)):
+        pipeline.arrange.return_value = changes
+        reference = Mock()
+        predict_multitrack(
+            "example.wav",
+            model_or_model_path=Mock(spec=Model),
+            performance=True,
+            midi_tempo=120,
+            auto_tune_strength=0,
+            on_reference=reference,
+        )
+        assert reference.call_count == comparisons
+
+
 def test_refresh_removes_only_its_own_obsolete_files(tmp_path: Path) -> None:
     stage, target = tmp_path / "stage", tmp_path / "song_basic_pitch"
     outside = tmp_path / "outside.mid"

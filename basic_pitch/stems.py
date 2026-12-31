@@ -780,8 +780,10 @@ def predict_multitrack(
         if on_reference is not None:
             # Exclude reassigned effects and parts split across instruments.
             # Comparing a residual line to the whole stem would report false gaps.
+            # The guitar keeps its name when its swells or ringing notes move to a new track.
+            split = {"guitar"} if any(name.startswith(("resonance", "ringing")) for name in changes) else set()
             for key in ("vocals", "guitar", "piano"):
-                if key not in stems_audio or key not in results or key in protected:
+                if key not in stems_audio or key not in results or key in protected | split:
                     continue
                 original = results[key].instrument
                 final = changes.get(key, original)
