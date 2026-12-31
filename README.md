@@ -109,9 +109,14 @@ gentle tuning, repeated phrase checks, reattack, picking and rhythm refinement. 
 - When the same tone continues across many apparent attacks, the fork can play
   the backing part with soft strings and MIDI expression (CC11). For short vocal
   effects, it checks whether jumps between overtones come from one sliding voice.
+- When a sustained synth pulses in sixteenths for two consecutive bars, the
+  fork follows the recorded dynamics with faster CC11 changes on synth strings.
+  It also follows pitch bends in repeated vocal samples. If several isolated
+  swells share one harmonic series, it moves them to a separate track and
+  uses CC74 to follow the changing brightness.
 - MIDI uses 960 ticks per quarter note. Lead and effect tracks specify a ±12 semitone wheel
   using MIDI RPN 0. If your DAW ignores those messages, set those tracks to ±12 manually.
-  The sub-bass uses ±2.
+  Repeated vocal sweeps also use ±12. The sub-bass and resonant swells use ±2.
 
 Add `--save-stem-midis --save-note-events --review-riffs` for individual parts, note events
 and a phrase review of the arrangement. Telephone, whinny and airhorn detection still use

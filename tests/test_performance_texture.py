@@ -41,6 +41,33 @@ def test_respect_separate_attacks_controller_and_protected_stem() -> None:
     assert perform_texture(part, wave, 22050) is part
 
 
+@pytest.mark.parametrize("rate", [22050, 44100])
+def test_sixteenth_pulses_follow_the_stem_and_do_not_add_attacks(rate: int) -> None:
+    part, _ = _pad(rate)
+    t = np.arange(5 * rate) / rate
+    # Split at the crest, away from the fast rise where a fresh attack is plausible.
+    pulse = 0.12 + 0.065 * np.cos(2 * np.pi * 8 * t)
+    wave = pulse * np.sin(2 * np.pi * 440 * t)
+    gated = perform_texture(part, wave, rate, 120)
+    smooth = perform_texture(part, wave, rate, 94)
+    assert gated.program == 50 and smooth.program == 49
+    assert len(gated.notes) == len(smooth.notes)
+    cc = gated.control_changes
+    assert len(cc) > len(smooth.control_changes)
+    expected = [pulse[round(c.time * rate)] for c in cc]
+    assert np.corrcoef(expected, [c.value for c in cc])[0, 1] > 0.95
+
+
+def test_slow_swells_keep_the_original_controls_even_with_a_tempo() -> None:
+    part, wave = _pad(22050)
+    with_tempo = perform_texture(part, wave, 22050, 120)
+    without = perform_texture(part, wave, 22050)
+    assert with_tempo.program == without.program == 49
+    assert [(c.time, c.value) for c in with_tempo.control_changes] == [
+        (c.time, c.value) for c in without.control_changes
+    ]
+
+
 def _harmonics(rate: int, root: bool = False) -> Tuple[pretty_midi.Instrument, np.ndarray]:
     part = pretty_midi.Instrument(53)
     wave = np.zeros(8 * rate)
