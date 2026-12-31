@@ -103,6 +103,12 @@ gentle tuning, repeated phrase checks, reattack, picking and rhythm refinement. 
   into a low-brass part. It also checks the other stem for recurring horn slides and
   rising sirens. Each effect gets its own pitch bends. If `--detect-sound airhorn`
   already found horns, the fork skips automatic horn detection.
+- For repeated piano and guitar chords, the fork checks whether a high note has a
+  fresh attack or is part of a fading chord. It gives long, filtered guitar tones
+  a separate track so their pitch and brightness can move independently.
+- When the same tone continues across many apparent attacks, the fork can play
+  the backing part with soft strings and MIDI expression (CC11). For short vocal
+  effects, it checks whether jumps between overtones come from one sliding voice.
 - MIDI uses 960 ticks per quarter note. Lead and effect tracks specify a ±12 semitone wheel
   using MIDI RPN 0. If your DAW ignores those messages, set those tracks to ±12 manually.
   The sub-bass uses ±2.

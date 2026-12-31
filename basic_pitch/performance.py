@@ -10,10 +10,13 @@ import pretty_midi
 from basic_pitch.constants import CONTOURS_BINS_PER_SEMITONE
 from basic_pitch.note_creation import NoteEvent
 from basic_pitch.performance_brass import perform_brass
+from basic_pitch.performance_chords import perform_chords, separate_ringing
 from basic_pitch.performance_drums import perform_drums, trim_drum_tails
 from basic_pitch.performance_horn import perform_horn
+from basic_pitch.performance_overtones import perform_overtones
 from basic_pitch.performance_pitch import perform_bass, perform_lead
 from basic_pitch.performance_siren import perform_siren
+from basic_pitch.performance_texture import perform_texture
 from basic_pitch.performance_timbre import perform_noise, perform_other
 
 RESOLUTION = 960
@@ -121,6 +124,20 @@ def arrange(
                 duration = len(audio["guitar"]) / sample_rate
                 if len(guitar.notes) < duration and np.median([n.end - n.start for n in guitar.notes]) < 0.25:
                     changes["guitar"] = _accompaniment(guitar, "Plucked echoes", 27, 0.69)
+        else:
+            vocal = perform_overtones(tracks["vocals"], audio["vocals"], sample_rate)
+            if vocal is not tracks["vocals"]:
+                changes["vocals"] = vocal
+
+    for key in ("piano", "guitar"):
+        if key in available and key not in changes:
+            chords = perform_chords(tracks[key], audio[key], sample_rate)
+            if chords is not tracks[key]:
+                if key == "guitar":
+                    chords, ringing = separate_ringing(chords, audio[key], sample_rate)
+                    if ringing is not None:
+                        add("ringing", ringing)
+                changes[key] = chords
 
     if "other" in available:
         other, effects = perform_other(tracks["other"], audio["other"], sample_rate)
@@ -135,6 +152,10 @@ def arrange(
             _wide_wheel(siren, bpm)
             add("siren", siren)
             other = _without_fragments(other, siren)
+        # Audio still contains any extracted effects. Their swells would move
+        # the volume of the remaining backing part.
+        if other is tracks["other"] and effects is None:
+            other = perform_texture(other, audio["other"], sample_rate)
         if other is not tracks["other"]:
             changes["other"] = other
         if effects and effects.notes:

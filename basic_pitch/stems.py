@@ -749,6 +749,9 @@ def predict_multitrack(
 
         resolution = RESOLUTION
         protected = {clip.stem for clip in clips}
+        # The loop review already verified individual piano attacks across repeats.
+        if "piano" in results and results["piano"].piano_loop is not None:
+            protected.add("piano")
         if sound_events:
             protected.add(SOUND_STEM)
         changes = arrange(
