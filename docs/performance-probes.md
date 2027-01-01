@@ -46,9 +46,20 @@ make their own sounds.
 | Is an edit closer alone and in the mix? | `performance_trials` | `test_performance_trials` |
 | Do saved files keep their channels and bend ranges? | `performance_file` | `test_performance_file` |
 | Does the mixer keep one clock and the recorded balance? | `performance_mixer` | `test_performance_mixer` |
+| Can a listener still choose the guitar sound that was not kept? | `performance_mixer` | `test_performance_mixer` |
+| Does each stem and track have one fader, and does a mix name what it leaves out? | `performance_mixer` | `test_performance_mixer` |
+| Which passages show a change of sound? | `performance_passages` | `test_performance_passages` |
+| Which stem did each track of an older package come from? | `saved_mixer` | `test_saved_mixer` |
+| Are the files, owners, mixes and passages of a saved mixer in order? | `performance_mixer` | `test_performance_mixer` |
+| Does a sampler key with over 127 layers keep them all? | `soundfont` | `test_saved_mixer` |
 
-The mixer test opens the page in a headless Chromium browser when Playwright is installed. It plays
-every preset and compares an exported WAV with the sources. Without a browser, that test is skipped.
+The mixer test opens the page in headless Chromium and WebKit browsers when Playwright is installed.
+It plays every preset and compares an exported WAV with the sources. Without a browser, that test is
+skipped.
+
+The kit made from a recording has at most three layers for each key. `soundfont.place_layers` is for
+sampler studies with more of them. It moves the trigger and the root of a zone to an unused key
+together, so the sample keeps its pitch and the General MIDI part keeps its real keys.
 
 ## Tried and left out
 

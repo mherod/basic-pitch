@@ -163,6 +163,41 @@ one gain, set so that the recorded band is as loud as the MIDI band, and the MID
 parts keep their levels. The singer therefore keeps their distance from the band.
 `balance.json` has the measured levels.
 
+When the song has a guitar, you can also choose the guitar sound that the checks did
+not keep. Both play the same notes. If nothing can play a part in the way that a
+preset asks for, the page names the part that it leaves out. Passages to loop come
+from changes in the level of each part, such as where the bass enters.
+
+To build a mixer for a package that you saved earlier, give it the separated stems:
+
+```bash
+python -m basic_pitch.saved_mixer package.zip --stems-dir stems --output mixer
+python -m basic_pitch.saved_mixer mixer --check
+```
+
+This also works with a package folder or a single MIDI file. It reads which stem each
+track came from, so that a part split from the vocals leaves with the MIDI voice. If
+nothing says where a track came from, the command stops and names the track. To put
+several stems and tracks under one fader, or to add other saved MIDI files with their
+own SoundFonts, describe them in a JSON file and pass it with `--plan`. Paths in the
+plan are relative to it:
+
+```json
+{
+  "title": "My song",
+  "parts": [
+    {"key": "effects", "label": "Effects", "original": ["vocals", "other"], "midi": ["Vocals", "Other"], "sampled": ["Siren"]},
+    {"key": "rhythm", "label": "Rhythm", "original": ["bass", "drums"], "midi": ["Bass", "Drums"]}
+  ],
+  "editions": {"sampled": {"midi": "siren.mid", "font": "siren.sf2", "label": "Sampled", "like": "original"}},
+  "mixes": [{"key": "siren", "name": "Sampled effects + MIDI rhythm", "base": "midi", "swap": {"effects": "sampled"}}]
+}
+```
+
+An edition with `like` stands in for single parts, at the level of the source that it
+names. One without it must hold every part, and keeps its own balance. Every stem and
+every track needs exactly one fader.
+
 The page needs no server or network. It contains the recording, so keep it private.
 
 ### Check playback against the recording

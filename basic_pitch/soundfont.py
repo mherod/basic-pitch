@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 import struct
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
@@ -50,6 +50,35 @@ def _name(text: str) -> bytes:
 
 def timecents(seconds: float) -> int:
     return round(1200 * float(np.log2(seconds)))
+
+
+def place_layers(counts: Mapping[int, int]) -> Dict[int, List[Tuple[int, Tuple[int, int]]]]:
+    """Give each recorded layer of a key a trigger of its own, as a sampler key and a velocity range.
+
+    A key has 127 velocities, so it cannot tell more layers apart. The rest move to keys that nothing
+    uses. Write such a zone with the sampler key as its ``root`` and in ``keys``. It then sounds at its
+    recorded pitch, and a General MIDI version of the part keeps the real key. List the layers of a key
+    from soft to loud. Each sampler key gets some of every loudness.
+    """
+    spare = [key for key in range(128) if key not in counts]
+    needed = {key: max(0, count - 1) // 127 for key, count in counts.items()}
+    if sum(needed.values()) > len(spare):
+        raise ValueError("Too many layers for the keys that are free")
+    placed: Dict[int, List[Tuple[int, Tuple[int, int]]]] = {}
+    for key in sorted(counts):
+        count = counts[key]
+        keys = [key]
+        del needed[key]
+        if count > 127:
+            # About 70 layers to a key leave each a little room. Keep enough keys for the parts that follow.
+            extra = min((count + 69) // 70 - 1, len(spare) - sum(needed.values()))
+            keys += [spare.pop() for _ in range(extra)]
+        placed[key] = []
+        for layer in range(count):
+            lane, step = layer % len(keys), layer // len(keys)
+            size = (count - lane + len(keys) - 1) // len(keys)
+            placed[key].append((keys[lane], (1 + 127 * step // size, 127 * (step + 1) // size)))
+    return placed
 
 
 def write_soundfont(path: Path, title: str, presets: Sequence[Preset]) -> None:

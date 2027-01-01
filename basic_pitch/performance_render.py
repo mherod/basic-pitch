@@ -24,9 +24,13 @@ def check_renderer(mp3: bool) -> Path:
 
 
 def _synthesize(midi: pretty_midi.PrettyMIDI, output: Path, sample_rate: int, fonts: Sequence[Path]) -> None:
-    """Play the serialized file. A preset in a later soundfont replaces the same one in an earlier font."""
     score = output.with_suffix(".mid")
     order_tracks(midi).write(str(score))
+    play_file(score, output, sample_rate, fonts)
+
+
+def play_file(score: Path, output: Path, sample_rate: int, fonts: Sequence[Path]) -> None:
+    """Play a MIDI file as it is. A preset in a later soundfont replaces the same one in an earlier font."""
     options = ["-ni", "-q", "-F", str(output), "-T", "wav", "-O", "float", "-r", str(sample_rate)]
     options += ["-g", "0.65", "-R", "1", "-C", "0"]
     subprocess.run(["fluidsynth", *options, *map(str, fonts), str(score)], check=True)
