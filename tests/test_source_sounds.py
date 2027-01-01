@@ -1,5 +1,6 @@
 """Local instruments follow the recording, but only MIDI notes can play them. A General MIDI player still works."""
 
+import json
 from pathlib import Path
 import shutil
 import struct
@@ -186,8 +187,63 @@ def test_local_sounds_come_from_midi_and_fall_back_to_general_midi(tmp_path: Pat
     assert np.abs(play_tracks(result, [silent], RATE, [font])[: size // 2]).max() < 1e-4
 
 
-def test_no_voice_or_drums_builds_nothing(tmp_path: Path) -> None:
+def test_piano_alone_builds_a_playable_bank_from_saved_midi(tmp_path: Path) -> None:
     keys = line("Piano", melody(), 0)
     item = StemReference("piano", play(song(keys), [keys], 44100), 44100, ("Piano",), ("Piano",))
-    midi, report = sounds.build_source_sounds(song(keys), [item], tmp_path / "none.sf2")
-    assert midi is None and not report and not list(tmp_path.iterdir())
+    song(keys).write(str(tmp_path / "input.mid"))
+    saved = pretty_midi.PrettyMIDI(str(tmp_path / "input.mid"))
+    font = tmp_path / "keys.sf2"
+    midi, report = sounds.build_source_sounds(saved, [item], font)
+    assert midi is not None and font.is_file()
+    info = json.loads(json.dumps(report, allow_nan=False))["piano"]["instruments"][0]
+    assert info["roots"] == sorted({note.pitch for note in keys.notes})
+    assert info["nearest"] == 0 and info["program"] == midi.instruments[0].program
+    assert len(_chunks(font.read_bytes())[b"phdr"]) == 2 * 38
+
+
+def test_silence_and_notes_outside_the_recording_do_not_invent_sounds(tmp_path: Path) -> None:
+    keys = line("Piano", [(69, 1.0, 1.4)], 0)
+    for wave in (np.zeros(2 * RATE), _tone(440)):
+        item = StemReference("piano", wave, RATE, (), ("Piano",))
+        midi, _ = sounds.build_source_sounds(song(keys), [item], tmp_path / "none.sf2")
+        assert midi is None and not list(tmp_path.iterdir())
+
+
+def test_instruments_in_an_unsung_vocal_stem_keep_their_own_sound(tmp_path: Path) -> None:
+    strings = line("Bowed strings in vocals", [(57, 0.0, 0.5)], 48)
+    item = StemReference("vocals", _tone(220), RATE, (), (strings.name,), sung=False)
+    midi, report = sounds.build_source_sounds(song(strings), [item], tmp_path / "strings.sf2")
+    assert midi is not None and report["vocals"]["instruments"][0]["track"] == strings.name
+    assert "Synthetic" not in report["vocals"]["sound"] and "skipped" not in report["vocals"]
+
+
+def test_a_removed_kick_ring_leaves_no_unused_preset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    kit = beat(2)
+    ring = line("Kick tails", [(45, 0.12, 0.3)], 79)
+    item = StemReference("drums", play(song(kit), [kit], RATE), RATE, (), (kit.name, ring.name))
+    monkeypatch.setattr(sounds, "play_tracks", play)
+    monkeypatch.setattr(sounds, "_settle_samples", lambda midi, *_: (sounds.swap_tracks(midi, [ring.name], []), []))
+    monkeypatch.setattr(sounds, "_layer_hits", lambda midi, *_: (midi, {"accepted": False}))
+    font = tmp_path / "kit.sf2"
+    result, report = sounds.build_source_sounds(song(kit, ring), [item], font, check=object())  # type: ignore[arg-type]
+    assert result is not None and [t.name for t in result.instruments] == [kit.name]
+    assert not report["drums"]["instruments"]
+    assert len(_chunks(font.read_bytes())[b"phdr"]) == 2 * 38
+
+
+def test_split_instruments_keep_unique_sounds_without_taking_another_tracks_program(tmp_path: Path) -> None:
+    left = line("Strings", [(57, 0, 0.5)], 48)
+    right = line("Lead", [(69, 0.5, 1)], 48)
+    plain = line("Added", [(53, 0, 1)], 48)
+    source = song(left, right, plain)
+    audio = np.concatenate([_tone(220), _tone(440)])
+    item = StemReference("other", audio, RATE, (), ("Strings", "Lead"))
+    font = tmp_path / "local.sf2"
+    midi, report = sounds.build_source_sounds(source, [item], font)
+    assert midi is not None and midi.instruments[-1] is plain
+    programs = [int(t.program) for t in midi.instruments]
+    assert len(set(programs)) == 3 and [t.program for t in source.instruments] == [48, 48, 48]
+    assert [i["program"] for i in report["other"]["instruments"]] == programs[:2]
+    assert [n.start for t in midi.instruments for n in t.notes] == [0, 0.5, 0]
+    phdr = _chunks(font.read_bytes())[b"phdr"]
+    assert [struct.unpack_from("<H", phdr, 38 * i + 20)[0] for i in range(2)] == sorted(programs[:2])

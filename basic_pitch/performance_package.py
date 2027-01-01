@@ -201,26 +201,40 @@ def _save_source_sounds(
     folder = stage / "sounds"
     folder.mkdir(exist_ok=True)
     font = folder / "source-sounds.sf2"
-    file = stem_files(stems_dir).get("drums")
+    files = stem_files(stems_dir)
+
+    def recording(item: StemReference) -> Tuple[np.ndarray, int]:
+        path = files.get(item.stem.lower())
+        return (read_stem(path), MIXER_RATE) if path else (item.samples, item.rate)
+
+    file = files.get("drums")
     drums = resample(read_stem(file).mean(axis=1), MIXER_RATE, RATE) if file else None
-    midi, report = build_source_sounds(after, references, font, check, drums)
+    midi, parts = build_source_sounds(after, references, font, check, drums, recording)
     if midi is None:
-        print("No voice or drum part could use sounds from this recording")
+        print("No instrument could use sounds from this recording")
         return [], None
+    made = [item for item in references if "sound" in parts.get(item.stem, {})]
+    report = {f"stem/{key}" if key in ("file", "measured") else key: value for key, value in parts.items()}
     report["file"] = write_midi(midi, folder / "source-sounds.mid")
-    report["measured"] = measure_source_sounds(midi, references, font, evidence, check)
+    measured = measure_source_sounds(midi, made, font, evidence, check)
+    report["measured"] = measured
     level = loudness(_decode(stage / "performance.mp3"), 16000)
     wave = play_tracks(midi, midi.instruments, 44100, [font], mono=False)
     encode_audition(wave, 44100, level, folder / "mix-enhanced.mp3")
     (folder / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     note = "Local only. Made from this recording"
     options = [{"stem": "mix", "sound": "Source sounds", "file": "sounds/mix-enhanced.mp3", "note": note}]
-    for stem in ("vocals", "drums"):
-        if (folder / f"{stem}-enhanced.mp3").exists() and "sound" in report.get(stem, {}):
-            sound = report[stem]["sound"]
-            options.append({"stem": stem, "sound": sound, "file": f"sounds/{stem}-enhanced.mp3", "note": note})
-    names = {"vocals": "Source voice", "drums": "Source hits"}
-    labels = {stem: label for stem, label in names.items() if "sound" in report.get(stem, {})}
+    labels = {}
+    for item in made:
+        stem = item.stem
+        audition = measured.get(stem if stem != "mix" else "stem/mix", {}).get("file")
+        if audition:
+            options.append({"stem": stem, "sound": parts[stem]["sound"], "file": f"sounds/{audition}", "note": note})
+        labels[stem] = "Sampled"
+        if stem == "vocals" and item.sung:
+            labels[stem] = "Source voice"
+        elif stem == "drums" and "track" in parts[stem]:
+            labels[stem] = "Source hits"
     played = {track.name for track in midi.instruments if track.notes}
     tracks = {item.stem: [n for n in item.after if n in played] for item in references if item.stem in labels}
     return options, midi_edition(midi, tracks, labels, font, like="original")

@@ -223,8 +223,8 @@ def main() -> None:
     parser.add_argument(
         "--source-sounds",
         action="store_true",
-        help="Also build a local synthetic voice and a drum kit from this recording. They stay out of the ZIP. "
-        "Requires --performance-package.",
+        help="Sample instruments and drums from their stems and model the singing voice. "
+        "The local MIDI and sound bank stay out of the ZIP. Requires --performance-package.",
     )
     parser.add_argument(
         "--bank-free",

@@ -8,7 +8,7 @@ from typing import Dict, List, Mapping, Sequence, Tuple
 import numpy as np
 
 # Generators from the SoundFont 2.01 specification, section 8.1.3.
-ATTACK, RELEASE, SCALE_TUNING, EXCLUSIVE_CLASS = 34, 38, 56, 57
+PAN, ATTACK, RELEASE, SCALE_TUNING, EXCLUSIVE_CLASS = 17, 34, 38, 56, 57
 _INSTRUMENT, _KEYS, _VELOCITIES, _SAMPLE, _LOOPS, _ATTENUATION = 41, 43, 44, 53, 54, 48
 
 

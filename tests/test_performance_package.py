@@ -358,6 +358,62 @@ def test_recorded_audio_and_its_sounds_stay_out_of_the_archive(tmp_path: Path) -
     assert solo.is_drum and solo.program == kit.program
 
 
+@pytest.mark.skipif(not shutil.which("fluidsynth") or not shutil.which("ffmpeg"), reason="Needs the GM renderer")
+def test_source_sounds_without_a_voice_or_kit_reach_the_workshop(tmp_path: Path) -> None:
+    rate = 22050
+    piano = line("Piano", [(60, 0.2, 1.3), (64, 1.4, 2.5), (67, 2.7, 4)], 0)
+    bass = line("Bass", [(36, 0.3, 1.5), (43, 2.2, 4)], 33)
+    parts = {"piano": piano, "bass": bass}
+    recorded = {name: play(song(part), [part], rate) for name, part in parts.items()}
+    source = tmp_path / "song.wav"
+    sf.write(str(source), sum(recorded.values()), rate)
+    stems = tmp_path / "input-stems"
+    stems.mkdir()
+    # A stereo file for the piano and just the reference for the bass.
+    sf.write(str(stems / "piano.wav"), np.column_stack([recorded["piano"], 0.6 * recorded["piano"]]), rate)
+    results = {name: StemTranscriptionResult(name, part, []) for name, part in parts.items()}
+    midi = merge_stem_instruments(list(results.values()), 120, resolution=960)
+    save_package(
+        source,
+        tmp_path,
+        midi,
+        midi,
+        results,
+        riff_report(results, midi),
+        rate,
+        False,
+        False,
+        references=[
+            StemReference(name, recorded[name], rate, (part.name,), (part.name,)) for name, part in parts.items()
+        ],
+        corrections=False,
+        match_sounds=False,
+        source_sounds=True,
+        stems_dir=stems,
+    )
+    target = tmp_path / "song_basic_pitch"
+    mixer = json.loads((target / "mixer" / "mixer.json").read_text())
+    mixes = {mix["key"]: mix["parts"] for mix in mixer["presets"]}
+    assert mixes["sounds"] == {part: "sampled" for part in parts}
+    balance = json.loads((target / "mixer" / "balance.json").read_text())
+    sounds = json.loads((target / "sounds" / "report.json").read_text())
+    assert sounds["file"]["problems"] == []
+    assert (target / "sounds" / "source-sounds.sf2").is_file()
+    assert (target / "sounds" / "source-sounds.mid").is_file()
+    for name, part in parts.items():
+        assert balance["parts"][name]["sampled"]["tracks"] == [part.name]
+        assert (target / "mixer" / "tracks" / f"{name}-sampled.js").is_file()
+        assert (target / "sounds" / sounds["measured"][name]["file"]).is_file()
+        assert f"sounds/{name}-enhanced.mp3" in (target / "index.html").read_text()
+        info = sounds[name]["instruments"][0]
+        comparison = sounds[name]["comparison"]
+        assert comparison["chosen"] in ("natural", "focused") and "band_error" in comparison["focused"]
+        assert info["zones"] == (2 if name == "piano" else 1) * info["samples"]
+        assert info["rate"] == (44100 if name == "piano" else rate)
+    with ZipFile(target / "package.zip") as shared:
+        assert not any(name.startswith(("sounds/", "mixer/")) for name in shared.namelist())
+
+
 @pytest.mark.parametrize("option", ["--no-corrections", "--no-sound-matching", "--source-sounds", "--bank-free"])
 def test_package_options_need_a_package(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], option: str

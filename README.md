@@ -301,8 +301,18 @@ will like, so the page can play each alternative at the same loudness. Add
 
 #### Build local sounds from the recording
 
-Add `--source-sounds` to make a voice and a drum kit that are closer to the
-recording than General MIDI allows.
+Add `--source-sounds` to a performance package to build instruments for every
+playable part with a usable stem. In Pitch Producer, **Build sounds from the
+recording** requests this automatically for new workshops.
+
+- Bass, guitar, piano, strings, leads and effects use short samples from their
+  own stems. The sampler looks for clear examples of each note across the song,
+  separates overlapping pitches and keeps soft and loud takes when available.
+  It removes the recorded pitch bend so the MIDI wheel can play it once.
+- For a stem made entirely of sampled instruments, the fork compares a natural
+  sound with a more pronounced attack. It checks pitch, timing, coverage and
+  tone against the recording. Tracks that share a stem get separate sounds
+  and keep their balance as a group.
 
 - The voice is synthetic. Its vowels follow the measured tone of the singer, and
   filtered noise adds breath and consonants. It contains no recorded audio and
@@ -313,10 +323,16 @@ recording than General MIDI allows.
   If the song has a programmed kick, a second kit with more layers is tried, and
   kept only if it is closer alone and in the full mix at the same loudness.
 
-Both are in `sounds/source-sounds.sf2`, with `source-sounds.mid` to play them and
-their measurements in `report.json`. Keep the kit private unless you have the
-right to share the recording. The files in the ZIP and the main performance do not
-depend on either sound.
+In the mixer, choose **MIDI with sounds from the recording** for the whole
+arrangement, or pick a source on each row. In a MIDI player, load
+`sounds/source-sounds.sf2` and open `sounds/source-sounds.mid`. Each note
+triggers its sample. Nearby keys share a sample if a pitch has no clear take.
+A track with no usable recording keeps its General MIDI sound.
+
+`sounds/report.json` lists the sampled keys, how often a neighbouring key
+was used, the comparisons and the final MIDI programs. Keep the bank and
+local previews private unless you have permission to share the recording.
+The portable ZIP and the main performance remain independent of the bank.
 
 #### Get closer without any samples
 
@@ -610,7 +626,7 @@ All upstream flags remain unchanged. This fork adds:
 | `--no-drums` | flag | `False` | Omit the GM Channel 10 drum track in multi-track mode. |
 | `--no-corrections` | flag | off | Skip every measured edit to notes and drum hits. Requires `--performance-package`. |
 | `--no-sound-matching` | flag | off | Keep the arranged voice and drum kit. Requires `--performance-package`. |
-| `--source-sounds` | flag | off | Also build a local voice and drum kit from the recording. Requires `--performance-package`. |
+| `--source-sounds` | flag | off | Build a local bank for every available instrument, including the synthetic voice and sampled drums. Requires `--performance-package`. |
 | `--bank-free` | flag | off | Also fit drums and bass to stock sounds, and write a synth version that needs no samples. Requires `--performance-package`. |
 | `--render-style` | `default`, `rock` | `default` | Also try electric guitars and a picked bass for the same notes. Requires `--performance-package`. |
 | `--detect-sound` | `airhorn`, `telephone`, `whinny` (repeatable) | none | Give each detected sound its own MIDI track. |

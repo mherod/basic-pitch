@@ -10,6 +10,8 @@ These are measurements. They narrow the options down, and a listener still has t
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -20,7 +22,7 @@ from scipy import signal
 
 from basic_pitch import performance_evaluation as ev
 from basic_pitch import performance_stems as stems
-from basic_pitch.kit_check import KitCheck, objection
+from basic_pitch.kit_check import KitCheck, band_error, band_levels, levels_at, objection
 from basic_pitch.performance_hits import RATE, audition_kits, compare_hits, hit_match, shape_velocities
 from basic_pitch.performance_picks import shift_notes, sound_delay
 from basic_pitch.performance_render import play_tracks
@@ -34,6 +36,7 @@ from basic_pitch.performance_voice import (
 )
 from basic_pitch.pulse_kit import NoPulse, beat_clock, build_pulse_kit, find_pulse_kit, measure_delay
 from basic_pitch.soundfont import Preset, write_soundfont
+from basic_pitch.source_instruments import InstrumentSamples, sample_instrument
 from basic_pitch.source_kit import build_kit, lift_part
 from basic_pitch.source_voice import build_voice
 from basic_pitch.stem_identity import BOWED, STRINGS
@@ -522,7 +525,7 @@ def _layer_hits(
     wide: np.ndarray,
     backing: np.ndarray,
     font: Path,
-    voices: Sequence[Preset],
+    instruments: Sequence[Preset],
     check: MixCheck,
 ) -> Tuple[Midi, Dict[str, Any]]:
     """Try a kit with many layers, if a programmed kick lets each sound be heard alone.
@@ -538,7 +541,9 @@ def _layer_hits(
         return midi, {"accepted": False, "reason": f"Not tried. {why}"}
     preset, part, layers = build_pulse_kit(kit, old)
     trial_font = font.with_name(f"{font.stem}-layers.sf2")
-    write_soundfont(trial_font, "Basic Pitch source sounds", [*voices, preset])
+    # This version removes the extra kick ring but must keep every other sampled instrument.
+    retained = [p for p in instruments if p.bank != 128 and p.name != "Kick tails"]
+    write_soundfont(trial_font, "Basic Pitch source sounds", [*retained, preset])
     try:
         heard = KitCheck(item, midi, check.recording(), [font])
         delay = measure_delay(kit, wide, play_tracks(midi, [part], RATE, [trial_font]))
@@ -574,20 +579,150 @@ def _layer_hits(
     }
 
 
+def _choose_samples(
+    midi: Midi, tracks: List[Track], item: stems.StemReference, natural: List[Preset], focused: List[Preset]
+) -> Tuple[bool, float, Dict[str, Any]]:
+    """Compare the same notes twice. A sharper attack must not cost the part its sustain."""
+    source = stems.resample(item.samples, item.rate, RATE)
+    ref = ev._features(stems.resample(source, RATE, ev._RATE))
+    count = len(ref.active)
+    source = np.pad(source, (0, count * RATE // 100 - len(source)))
+    top = min(RATE, item.rate) / 2
+    bands, level = band_levels(source, top), stems.loudness(source, RATE)
+
+    def listen(bank: List[Preset], path: Path) -> Tuple[Dict[str, Any], float]:
+        write_soundfont(path, "Instrument check", bank)
+        wave = stems.play_stem(midi, tracks, count, [path])
+        features = ev._features(stems.resample(wave, RATE, ev._RATE), count)
+        match: Dict[str, Any] = _brief(ev._measure(ref, features, 0, count))
+        match["band_error"] = band_error(bands, levels_at(wave, level, top))
+        return match, level - stems.loudness(wave, RATE)
+
+    with TemporaryDirectory() as tmp:
+        a, a_level = listen(natural, Path(tmp) / "natural.sf2")
+        b, b_level = listen(focused, Path(tmp) / "focused.sf2")
+
+    def score(found: Dict[str, Any]) -> float:
+        return sum(value or 0.0 for value in _brief(found).values()) - float(found["band_error"])
+
+    use = score(b) > score(a) + 0.01 and _harm(a, b, 0.02) is None
+    return use, b_level if use else a_level, {"natural": a, "focused": b, "chosen": "focused" if use else "natural"}
+
+
+_Recording = Callable[[stems.StemReference], Tuple[np.ndarray, int]]
+
+
+def _sample_parts(
+    midi: Midi,
+    references: Sequence[stems.StemReference],
+    singer: Optional[Track],
+    presets: List[Preset],
+    report: Dict[str, Any],
+    recording: Optional[_Recording],
+    compare: bool,
+) -> Midi:
+    """Give each instrument a program of its own. Never take a program from an unsampled track."""
+    programs = [p.program for p in presets if p.bank == 0] + [t.program for t in midi.instruments if not t.is_drum]
+    owners = [name for item in references for name in item.after]
+    changes: Dict[str, Track] = {}
+    levels: Dict[str, float] = {}
+    for item in references:
+        tracks = _own_tracks(item, midi)
+        candidates = [
+            t
+            for t in tracks
+            if not t.is_drum
+            and t is not singer
+            and not (item.stem == "vocals" and not item.sung and t.program in VOICES)
+        ]
+        if not candidates:
+            continue
+        samples, rate = recording(item) if recording else (item.samples, item.rate)
+        entry = report.setdefault(item.stem, {})
+        captured: List[InstrumentSamples] = []
+        skipped: List[Dict[str, Any]] = []
+        for part in candidates:
+            # Keep the GM timbre when possible. Otherwise try its family first.
+            free = (p for p in range(128) if p not in programs)
+            program = int(part.program)
+            if programs.count(program) > 1:
+                program = min(free, key=lambda p: (p // 8 != part.program // 8, abs(p - part.program)), default=-1)
+            try:
+                if owners.count(part.name) != 1:
+                    raise ValueError("More than one stem claims this track")
+                if program < 0:
+                    raise ValueError("No free program for this track")
+                track = copy(part)
+                track.program = program
+                captured.append(sample_instrument(track, tracks, samples, rate, item.ignored))
+            except ValueError as error:
+                skipped.append({"track": part.name, "skipped": str(error)})
+                continue
+            programs.append(program)
+            changes[part.name] = track
+        del samples
+        selected = [instrument.preset() for instrument in captured]
+        group = [instrument.part for instrument in captured]
+        if compare and group and len(group) == len(tracks) and len(item.samples) >= item.rate // 10:
+            # A stem may hold several instruments. Hear them together and set their level only once.
+            focused = [instrument.preset(focused=True) for instrument in captured]
+            use, levels[item.stem], entry["comparison"] = _choose_samples(midi, group, item, selected, focused)
+            if use:
+                selected = focused
+        presets.extend(selected)
+        entry["instruments"] = [instrument.describe(p) for instrument, p in zip(captured, selected)] + skipped
+        if group and "sound" not in entry:
+            if "skipped" in entry:
+                entry["voice_skipped"] = entry.pop("skipped")
+            entry["sound"] = "Recorded notes from " + ", ".join(track.name for track in group)
+            if len(group) == 1:
+                entry.update(track=group[0].name, program=group[0].program)
+    result = copy(midi)
+    result.instruments = [changes.get(t.name, t) for t in midi.instruments]
+    _level_instruments(result, levels, report)
+    return result
+
+
+def _level_instruments(midi: Midi, levels: Mapping[str, float], report: Dict[str, Any]) -> None:
+    """Match the recorded balance across stems without changing expression or the main score."""
+    if len(levels) < 2:
+        return
+    centre = float(np.median(list(levels.values())))
+    for stem, difference in levels.items():
+        scale = 10 ** (float(np.clip(difference - centre, -24, 12)) / 40)
+        for info in report[stem]["instruments"]:
+            if "program" not in info:
+                continue
+            track = next(t for t in midi.instruments if t.name == info["track"])
+            # The track is our copy. Preserve the original automation, including silence.
+            controls = list(track.control_changes)
+            if not any(c.number == _VOLUME and c.time == 0 for c in controls):
+                controls.insert(0, pretty_midi.ControlChange(_VOLUME, 100, 0))
+            track.control_changes = [
+                (
+                    pretty_midi.ControlChange(_VOLUME, min(127, round(c.value * scale)), c.time)
+                    if c.number == _VOLUME
+                    else c
+                )
+                for c in controls
+            ]
+            info["volume"] = next(c.value for c in track.control_changes if c.number == _VOLUME)
+
+
 def build_source_sounds(
     midi: Midi,
     references: Sequence[stems.StemReference],
     font: Path,
     check: Optional[MixCheck] = None,
     drums: Optional[np.ndarray] = None,
+    recording: Optional[_Recording] = None,
 ) -> Tuple[Optional[Midi], Dict[str, Any]]:
     """Write a local instrument file whose sounds follow this recording, and return MIDI that plays it.
 
-    The voice is synthetic. Its vowels follow the singer's measured spectrum, and it holds no
-    recorded audio. The drum kit samples single hits from the drum stem. Without the
-    instrument file, both parts still play on a General MIDI synth. With a check of the full
-    mix, the sampled hits are also fitted to their stem, and a kit with more layers is tried.
-    Drums is the mono drum stem at 32 kHz in full quality. The references leave out its top octave.
+    The voice models vowels. The kit samples individual hits. Every other instrument plays
+    short notes from its stem. The optional recording reader supplies full-quality stereo,
+    one stem at a time. Drums is the mono drum stem at 32 kHz. With a full mix check, fit
+    the instrument levels and try a kit with more layers.
     """
     by_stem = {item.stem: item for item in references}
     presets: List[Preset] = []
@@ -608,7 +743,7 @@ def build_source_sounds(
             voice, preset = build_voice(singer, item.samples, item.rate, program)
             presets.append(preset)
             replaced.append(("vocals", voice))
-            report["vocals"].update(sound="Synthetic voice shaped by the singer's vowels", program=program)
+            report["vocals"].update(sound="Synthetic voice shaped by the singer's vowels", program=int(program))
         except ValueError as error:
             report["vocals"]["skipped"] = str(error)
     if drummer:
@@ -621,15 +756,15 @@ def build_source_sounds(
         report["drums"] = {
             "track": drummer.name,
             "sound": "Single hits sampled from the drum stem",
-            "program": drummer.program,
+            "program": int(drummer.program),
         }
     vocal = by_stem.get("vocals")
     if vocal is not None and vocal.sung is False:
         report["vocals"] = {"skipped": "No clear singing in the vocal stem"}
+    result = _sample_parts(midi, references, singer, presets, report, recording, check is not None)
     if not presets:
         return None, report
     write_soundfont(font, "Basic Pitch source sounds", presets)
-    result = midi
     for stem, track in replaced:
         if track.is_drum:
             wide = stems.resample(by_stem[stem].samples, by_stem[stem].rate, RATE)
@@ -641,13 +776,16 @@ def build_source_sounds(
         report[stem].update(levels)
         result = swap_tracks(result, [track.name], [track])
     if drummer and drums is not None and check is not None:
-        item, voices = by_stem["drums"], [preset for preset in presets if preset.bank != 128]
-        result, report["drums"]["fitted"] = _settle_samples(result, item, font, check)
-        result, report["drums"]["layered"] = _layer_hits(
-            result, item, drums, _backing(references, "drums"), font, voices, check
-        )
-        if report["drums"]["layered"]["accepted"]:
-            report["drums"]["sound"] = "Layered hits sampled from the drum stem"
+        item, kit = by_stem["drums"], report["drums"]
+        result, kit["fitted"] = _settle_samples(result, item, font, check)
+        result, kit["layered"] = _layer_hits(result, item, drums, _backing(references, "drums"), font, presets, check)
+        if kit["layered"]["accepted"]:
+            kit["sound"] = "Layered hits sampled from the drum stem"
+        # Either drum check can retire the extra kick ring. The small kit still needs its bank updated.
+        if any(p.name == "Kick tails" for p in presets) and not any(t.name == "Kick tails" for t in result.instruments):
+            if not kit["layered"]["accepted"]:
+                write_soundfont(font, "Basic Pitch source sounds", [p for p in presets if p.name != "Kick tails"])
+            kit["instruments"] = [i for i in kit.get("instruments", []) if i["track"] != "Kick tails"]
     return result, report
 
 
@@ -660,9 +798,9 @@ def measure_source_sounds(
 ) -> Dict[str, Any]:
     """Measure the local sounds in the same way as the General MIDI ones, and save solos beside the font."""
     result: Dict[str, Any] = {"mix": check.measure(midi, [font])}
-    for item in references:
+    for number, item in enumerate(references):
         tracks = [t for t in midi.instruments if t.name in item.after and t.notes]
-        if item.stem not in ("vocals", "drums") or item.stem not in evidence or not tracks:
+        if item.stem not in evidence or not tracks:
             continue
         low = stems.resample(item.samples, item.rate, ev._RATE)
         ref = ev._features(low)
@@ -670,15 +808,20 @@ def measure_source_sounds(
         wave = stems.play_stem(midi, tracks, count, [font])
         played = stems.resample(wave, RATE, ev._RATE)
         entry = ev._measure(ref, ev._features(played, count), 0, count)
-        if item.stem == "vocals":
-            line, sung = (stems.track_melody(x, "melody") for x in (low, played))
+        if item.stem == "bass" or (item.stem == "vocals" and item.sung is not False):
+            role = "bass" if item.stem == "bass" else "melody"
+            line, sung = (stems.track_melody(x, role) for x in (low, played))
             entry["melody"] = stems.compare_contours(line, sung, np.ones(count, dtype=bool))
-            entry["sound"] = compare_voice(low, played)
-        else:
+            if role == "melody":
+                entry["sound"] = compare_voice(low, played)
+        elif item.stem == "drums":
             kit = next((t for t in tracks if t.is_drum), None)
             # A drum stem can hold only a sweep of noise, which plays on a melodic track.
             if kit is not None:
                 entry["hits"] = compare_hits(stems.resample(item.samples, item.rate, RATE), wave, kit)
-        result[item.stem] = entry
-        stems.encode_audition(wave, RATE, evidence[item.stem].level_db, font.with_name(f"{item.stem}-enhanced.mp3"))
+        # A custom stem name must not change the output directory or replace the full mix.
+        safe = item.stem if re.fullmatch(r"(?!mix$)[a-z0-9_]+", item.stem) else f"stem-{number}"
+        entry["file"] = f"{safe}-enhanced.mp3"
+        result[item.stem if item.stem != "mix" else "stem/mix"] = entry
+        stems.encode_audition(wave, RATE, evidence[item.stem].level_db, font.with_name(entry["file"]))
     return result
