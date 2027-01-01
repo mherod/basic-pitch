@@ -36,6 +36,11 @@ def band_levels(wave: np.ndarray, top: float) -> np.ndarray:
     return result
 
 
+def levels_at(wave: np.ndarray, loud: float, top: float) -> np.ndarray:
+    """Return the band levels that a sound would have at a given ``loudness``, in dB."""
+    return band_levels(wave * 10 ** ((loud - loudness(wave, RATE)) / 20), top)
+
+
 def band_error(recorded: np.ndarray, played: np.ndarray) -> float:
     """Return how far two sets of band levels differ. Nothing played scores 1, and less is closer."""
     a, b = (np.maximum(levels, 0) ** 0.65 for levels in (recorded, played))
@@ -82,8 +87,7 @@ class KitCheck:
             sound = wave if name == "stem" else wave + self.rest
             features = ev._features(resample(sound, RATE, ev._RATE), self.frames)
             found = ev._measure(place.features, features, 0, self.frames)
-            level = sound * 10 ** ((place.level - loudness(sound, RATE)) / 20)
-            error = band_error(place.bands, band_levels(level, place.top))
+            error = band_error(place.bands, levels_at(sound, place.level, place.top))
             result[name] = {**{key: found[key] for key in _KEPT}, "band_error": error}
         return result
 

@@ -15,6 +15,8 @@ import numpy as np
 import pretty_midi
 from scipy import ndimage, signal
 
+from basic_pitch.kit_check import band_levels
+
 RATE = 32000
 _LOW_RATE = 4000
 _STEP = 0.02
@@ -252,6 +254,48 @@ def reverse_hits(stem: np.ndarray) -> List[pretty_midi.Instrument]:
                 (rings if pitches else hisses).append(Ring(begin, pitches or (60.0,), swell + top))
     tracks = [("Reversed hits", _ROUND, rings), ("Reversed noise", _NOISE, hisses)]
     return [_track(name, program, found) for name, program, found in tracks if found]
+
+
+def swell_noise(stem: np.ndarray, played: np.ndarray) -> Optional[pretty_midi.Instrument]:
+    """Return a track for slow swells of a brush or cymbal that repeat at least three times.
+
+    Both are mono at 32 kHz on the same scale, and played holds the drum part. A swell counts only if it
+    rises above 2 kHz with little below it, and the part has nothing there.
+    """
+    from basic_pitch.performance_siren import _matches
+
+    heard, ours = (band_levels(wave, RATE / 2) for wave in (stem, played[: len(stem)]))
+    size = min(len(heard), len(ours))
+    air, old = (np.linalg.norm(levels[:size, 4:], axis=1) for levels in (heard, ours))
+    low = np.linalg.norm(heard[:size, :2], axis=1)
+    top = float(np.quantile(air, 0.995)) if size else 0.0
+    if top < 1e-4:
+        return None
+    high = signal.sosfiltfilt(signal.butter(4, 2350, btype="highpass", fs=RATE, output="sos"), stem).astype(np.float32)
+    hot = ndimage.binary_closing((air > 0.042 * top) & (air > 2.8 * old) & (air > 4.5 * low), np.ones(13))
+    step = round(100 * _STEP)
+    rings: List[Ring] = []
+    for first, last in np.flatnonzero(np.diff(np.r_[False, hot, False])).reshape(-1, 2):
+        third = (last - first) // 3
+        rises = third and np.median(air[last - third : last]) > 1.25 * np.median(air[first : first + third])
+        if not 55 <= last - first <= 350 or not rises or any(abs(first / 100 - r.start) < 1 for r in rings):
+            continue
+        # Strokes and hats cover the soft start. The loud end tells one swell from another.
+        reach = last - first - third
+        ends = [
+            int(at) * 100 // RATE for at in _matches(high, high[(first + third) * RATE // 100 : last * RATE // 100])
+        ]
+        before, count = third + 24, (last - first + 57) // step * step
+        starts = [
+            at - before for at in ends if before <= at <= size - count + before and np.mean(hot[at : at + reach]) > 0.6
+        ]
+        if len(starts) < 3:
+            continue
+        rows = np.array([_db(air[at : at + count].reshape(-1, step).mean(axis=1)) for at in starts])
+        tops = np.sort(rows, axis=1)[:, -8:].mean(axis=1)
+        shape = ndimage.gaussian_filter1d(np.median(rows - tops[:, None], axis=0), 1.5)
+        rings += [Ring(at / 100, (60.0,), shape + top) for at, top in zip(starts, tops)]
+    return _track("Noise swells", _NOISE, rings) if rings else None
 
 
 def match_level(track: pretty_midi.Instrument, target: np.ndarray, played: np.ndarray, whole: bool = False) -> None:
