@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from zipfile import ZipFile
 
 import numpy as np
@@ -108,16 +108,9 @@ def find_references(
     return assign_stems(stems, rate, {}, tracks, sources)
 
 
-def file_edition(
-    path: Path,
-    tracks: Mapping[str, Sequence[str]],
-    labels: Mapping[str, str],
-    font: Optional[Path] = None,
-    like: Optional[str] = None,
-) -> Edition:
-    """Play tracks of a saved file. Every message keeps its tick and channel, because nothing is written again."""
+def open_score(path: Path) -> Tuple[Any, Dict[int, str]]:
+    """Read a saved file with its messages in order. Return it with the name of each track that has notes."""
     import mido
-    import soundfile as sf
 
     score = mido.MidiFile(str(path))
     sounding = {
@@ -127,17 +120,37 @@ def file_edition(
     }
     if score.type != 1 or any(message.type == "set_tempo" for i in sounding for message in score.tracks[i]):
         raise ValueError(f"{path.name} needs a track for each instrument, and its tempo in a track without notes")
-    check_owners(tracks, list(sounding.values()), whole=like is None)
+    return score, sounding
 
-    def play(names: Sequence[str]) -> np.ndarray:
-        kept = [track for i, track in enumerate(score.tracks) if i not in sounding or sounding[i] in names]
-        with TemporaryDirectory() as scratch:
-            part, wave = Path(scratch) / "part.mid", Path(scratch) / "part.wav"
-            mido.MidiFile(type=1, ticks_per_beat=score.ticks_per_beat, tracks=kept).save(str(part))
-            play_file(part, wave, RATE, [check_renderer(False), *([font] if font else [])])
-            return np.asarray(sf.read(str(wave), dtype="float32", always_2d=True)[0])
 
-    return Edition(play, tracks, labels, like)
+def play_saved(path: Path, names: Optional[Sequence[str]] = None, font: Optional[Path] = None) -> np.ndarray:
+    """Play a saved file, or some of its tracks, in stereo. Every message keeps its tick and channel."""
+    import mido
+    import soundfile as sf
+
+    score, sounding = open_score(path)
+    kept = [
+        track
+        for index, track in enumerate(score.tracks)
+        if names is None or index not in sounding or sounding[index] in names
+    ]
+    with TemporaryDirectory() as scratch:
+        part, wave = Path(scratch) / "part.mid", Path(scratch) / "part.wav"
+        mido.MidiFile(type=1, ticks_per_beat=score.ticks_per_beat, tracks=kept).save(str(part))
+        play_file(part, wave, RATE, [check_renderer(False), *([font] if font else [])])
+        return np.asarray(sf.read(str(wave), dtype="float32", always_2d=True)[0])
+
+
+def file_edition(
+    path: Path,
+    tracks: Mapping[str, Sequence[str]],
+    labels: Mapping[str, str],
+    font: Optional[Path] = None,
+    like: Optional[str] = None,
+) -> Edition:
+    """Offer tracks of a saved file as a source of the mixer, without writing the file again."""
+    check_owners(tracks, list(open_score(path)[1].values()), whole=like is None)
+    return Edition(lambda names: play_saved(path, names, font), tracks, labels, like)
 
 
 def _read_score(path: Path) -> pretty_midi.PrettyMIDI:
@@ -168,9 +181,16 @@ def read_plan(path: Path) -> Dict[str, Any]:
 
 
 def build_saved_mixer(
-    saved: Path, stems_dir: Path, output: Path, plan: Optional[Mapping[str, Any]] = None
+    saved: Path,
+    stems_dir: Path,
+    output: Path,
+    plan: Optional[Mapping[str, Any]] = None,
+    offer: Optional[Callable[[Sequence[Mapping[str, Any]]], Mapping[str, Edition]]] = None,
 ) -> Dict[str, Any]:
-    """Build the mixer of a saved package, ZIP or MIDI file. Return what its page offers."""
+    """Build the mixer of a saved package, ZIP or MIDI file. Return what its page offers.
+
+    ``offer`` gets the parts that the faders control, and returns more sources for them.
+    """
     if output.exists():
         raise FileExistsError(f"{output} exists already")
     plan = plan or {}
@@ -201,6 +221,8 @@ def build_saved_mixer(
         found = other_guitar(midi, guitar, review.get("choices", {}).get("edits", ()))
         if found and found[0] not in editions:
             editions[found[0]] = found[1]
+        if offer is not None:
+            editions = {**offer(parts), **editions}
         options = {name: plan[name] for name in ("cues", "mixes", "note", "library") if name in plan}
         title = plan.get("title") or re.sub(r"_basic_pitch$", "", saved.resolve().stem)
         folder = Path(scratch) / "new"

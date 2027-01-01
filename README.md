@@ -318,6 +318,39 @@ their measurements in `report.json`. Keep the kit private unless you have the
 right to share the recording. The files in the ZIP and the main performance do not
 depend on either sound.
 
+#### Get closer without any samples
+
+Add `--bank-free` to rebuild the performance without a SoundFont made from the
+recording. There are two separate answers, in the local `bank-free` folder:
+
+- `general-midi.mid` works in every General MIDI player. It has new drums and a new
+  bass, and every other track stays as it is. Synth patches play the low tones of the
+  drums with the pitch and fade of the recording, and percussion on channel 10 plays
+  the attacks. The bass follows the slides and levels of its stem. If the bass plays
+  something else on each side, it becomes two tracks. Drums come first, because the
+  bass is judged on top of them.
+- `synth` has a MIDI file for each part that the synth plays better, and
+  `synth_player.py` to play them. These hold the pitch, level and phase of sine waves,
+  and the level of filtered noise. **They are not General MIDI.** In another player
+  they sound wrong. The player works without this library and uses no samples.
+
+```bash
+python synth_player.py . song.wav
+```
+
+Each part has to come closer to its stem and to the full mix at the same loudness, and
+so does the saved file as a whole. Otherwise the earlier part stays. `report.json` has
+every trial and its reason. The review page plays both answers, and the mixer offers
+them as sources. To do the same for a package that you saved earlier, a ZIP or a MIDI
+file, give it the stems and the recording:
+
+```bash
+python -m basic_pitch.bank_free package.zip --stems-dir stems --recording song.webm --output new --mixer
+```
+
+Keep the `synth` files private unless you have the right to share the recording. They
+follow it closely.
+
 ### Recover notes and settle drum hits
 
 Separation loses notes, and a note decoder can split them, move them or put them in
@@ -578,6 +611,7 @@ All upstream flags remain unchanged. This fork adds:
 | `--no-corrections` | flag | off | Skip every measured edit to notes and drum hits. Requires `--performance-package`. |
 | `--no-sound-matching` | flag | off | Keep the arranged voice and drum kit. Requires `--performance-package`. |
 | `--source-sounds` | flag | off | Also build a local voice and drum kit from the recording. Requires `--performance-package`. |
+| `--bank-free` | flag | off | Also fit drums and bass to stock sounds, and write a synth version that needs no samples. Requires `--performance-package`. |
 | `--render-style` | `default`, `rock` | `default` | Also try electric guitars and a picked bass for the same notes. Requires `--performance-package`. |
 | `--detect-sound` | `airhorn`, `telephone`, `whinny` (repeatable) | none | Give each detected sound its own MIDI track. |
 | `--save-effect-samples` | flag | off | Export detected telephone and whinny clips with sampler MIDI, WAV, SFZ, SF2 and CSV files. |

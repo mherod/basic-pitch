@@ -15,8 +15,8 @@ from basic_pitch.performance_hits import RATE
 from basic_pitch.performance_stems import StemReference, loudness, measure_loudness, play_stem, resample
 
 _HOP = RATE // 100
-_EDGES = (27, 115, 260, 750, 2300, 5100, 8800, 16000)
-_KEPT = ("timing", "coverage", "missing_seconds", "lag_ms")
+EDGES = (27, 115, 260, 750, 2300, 5100, 8800, 16000)
+KEPT = ("timing", "coverage", "missing_seconds", "lag_ms")
 _SAME_LOUDNESS = 0.35
 PLACES = {"stem": "against its stem", "mix": "in the full mix"}
 
@@ -27,8 +27,8 @@ def band_levels(wave: np.ndarray, top: float) -> np.ndarray:
     padded = np.pad(wave, (size // 2, size))
     views = np.lib.stride_tricks.sliding_window_view(padded, size)[::_HOP][: len(wave) // _HOP]
     window = np.hanning(size).astype(np.float32)
-    edges = np.searchsorted(np.fft.rfftfreq(size, 1 / RATE), np.minimum(_EDGES, top))
-    result = np.zeros((len(views), len(_EDGES) - 1), dtype=np.float32)
+    edges = np.searchsorted(np.fft.rfftfreq(size, 1 / RATE), np.minimum(EDGES, top))
+    result = np.zeros((len(views), len(EDGES) - 1), dtype=np.float32)
     for first in range(0, len(views), 1024):
         power = np.abs(np.fft.rfft(views[first : first + 1024] * window)) ** 2
         for band, (low, high) in enumerate(zip(edges, edges[1:])):
@@ -88,18 +88,18 @@ class KitCheck:
             features = ev._features(resample(sound, RATE, ev._RATE), self.frames)
             found = ev._measure(place.features, features, 0, self.frames)
             error = band_error(place.bands, levels_at(sound, place.level, place.top))
-            result[name] = {**{key: found[key] for key in _KEPT}, "band_error": error}
+            result[name] = {**{key: found[key] for key in KEPT}, "band_error": error}
         return result
 
 
-def objection(old: Mapping[str, Any], new: Mapping[str, Any]) -> Optional[str]:
+def objection(old: Mapping[str, Any], new: Mapping[str, Any], places: Mapping[str, str] = PLACES) -> Optional[str]:
     """Say why one version is no better than another, or return None.
 
     It must be closer in its bands, alone and in the mix, and as good in everything else.
     """
     if abs(new["lufs"] - old["lufs"]) > _SAME_LOUDNESS:
         return "Cannot be as loud as the part that it replaces"
-    for name, where in PLACES.items():
+    for name, where in places.items():
         a, b = old[name], new[name]
         if b["band_error"] > a["band_error"] - 0.0001:
             return f"No closer in tone and level {where}"

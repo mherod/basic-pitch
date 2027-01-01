@@ -23,8 +23,8 @@ class _Features:
     chroma: np.ndarray
 
 
-def _decode(path: Path, rate: int = _RATE) -> np.ndarray:
-    """Use the same decoder for the original, including WebM, and both renders."""
+def _decode(path: Path, rate: int = _RATE, channels: int = 1) -> np.ndarray:
+    """Use the same decoder for the original, including WebM, and both renders. Stereo gives (time, channel)."""
     if not path.is_file():
         raise FileNotFoundError(path)
     proc = subprocess.run(
@@ -40,7 +40,7 @@ def _decode(path: Path, rate: int = _RATE) -> np.ndarray:
             "-map",
             "0:a:0",
             "-ac",
-            "1",
+            str(channels),
             "-ar",
             str(rate),
             "-f",
@@ -52,7 +52,8 @@ def _decode(path: Path, rate: int = _RATE) -> np.ndarray:
     )
     if proc.returncode or not proc.stdout:
         raise ValueError(f"Cannot decode audio from {path.name}")
-    return np.frombuffer(proc.stdout, dtype="<f4")
+    samples = np.frombuffer(proc.stdout, dtype="<f4")
+    return samples if channels == 1 else samples.reshape(-1, channels)
 
 
 def _chroma(wave: np.ndarray, active: np.ndarray) -> np.ndarray:

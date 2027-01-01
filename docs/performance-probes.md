@@ -45,6 +45,10 @@ make their own sounds.
 | Does noise swell more than once without a note? | `performance_rings` | `test_soft_strokes` |
 | Is a whole kit closer at the same loudness, band by band? | `kit_check` | `test_pulse_kit` |
 | Which voice and kit are closest at the recorded level? | `performance_sounds` | `test_performance_sounds` |
+| Which stock sounds add up to the drums, at which pitch and with which fade? | `gm_drums`, `resonances` | `test_bank_free` |
+| What does a bass play on each side, with its slides and its level? | `gm_bass` | `test_bank_free` |
+| Does a new part come closer, and does the saved file keep everything else? | `gm_refit` | `test_bank_free` |
+| Can sine waves and noise play a stem without any sample? | `synth_score`, `synth_player` | `test_synth_score` |
 | Do sampled hits speak early or late? | `performance_sounds` | `test_performance_sounds` |
 | Do electric guitars or a picked bass suit the same notes? | `performance_trials` | `test_performance_trials` |
 | Is an edit closer alone and in the mix? | `performance_trials` | `test_performance_trials` |
@@ -104,6 +108,31 @@ is easy to add. `soft_strokes` asks for more evidence:
    between the strokes, so a rest cannot fill up. The `kit_check` limits apply as well.
 
 Slow noise swells need at least three copies with the same waveform, each missing from the part.
+
+### When no sound may come from the recording
+
+A kit sampled from the recording is the closest, but it cannot be shared and needs its SoundFont.
+`--bank-free` looks for the best result without one, in two separate ways.
+
+**With stock sounds.** `gm_drums` splits the low drums into five bands. The tone in each one becomes a
+track with its own pitch and fade, played by a plain synth patch. The patch is played once, and its
+expression is corrected by what was heard. Every percussion key of the kit is measured too. What the
+tones leave over goes to the hits that explain most of it, and a hit has to start at a rise in the stem.
+`gm_bass` follows one line through its slides, for each side if the two differ. `gm_refit` then decides:
+
+1. A part plays as loudly as its stem, alone and over parts that do not change.
+2. The error in seven bands has to fall in both places, and nothing else may get worse.
+3. Drums are settled first, and the bass is judged on top of them.
+4. The new tracks go into a copy of the saved file. Every other track and the tempo map stay as they were,
+   message by message. That file is played again and has to pass as well.
+
+If the chosen kit is not the standard one, the report also says how the file sounds with the standard kit.
+
+**With a synth of its own.** `synth_score` follows the tones of any stem with their phase, and describes
+the rest as noise in eight bands. Silence stays silent, and noise never fades in before its attack. Sides
+that are out of phase get tones of their own, because they would cancel in the middle. `synth_player`
+plays the files without samples. A part that is refused gets another chance after the others, since a
+wrong neighbour can hide the gain. These files are never named or offered as General MIDI.
 
 ## Tried and left out
 

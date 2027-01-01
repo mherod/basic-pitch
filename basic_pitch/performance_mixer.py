@@ -41,6 +41,7 @@ _TAIL = 4096
 _SILENT = -60.0  # LUFS. A part this quiet cannot set a level.
 _LABELS = {"other": "Other instruments", "unassigned": "Added effects"}
 _GUITARS = {"rock": "rock guitar", "default": "default guitar"}
+_BANK_FREE = {"tuned": "MIDI with tuned drums and bass", "synth": "Synth without samples"}
 _DRIVEN = 0.25  # Drive guitar notes at least this long, in seconds.
 _FILES = {"original": "original-vocals.mp3", "sampled": "source-voice.mp3"}
 
@@ -120,7 +121,7 @@ def other_guitar(
     return source, midi_edition(song, tracks, {"guitar": label}, like="midi")
 
 
-def _fit(wave: np.ndarray, frames: int) -> np.ndarray:
+def fit_length(wave: np.ndarray, frames: int) -> np.ndarray:
     """Return finite stereo audio of a set length."""
     if wave.ndim == 1:
         wave = np.repeat(wave[:, None], 2, axis=1)
@@ -141,6 +142,12 @@ def read_stem(path: Path) -> np.ndarray:
     wave, rate = sf.read(str(path), dtype="float32", always_2d=True)
     sides = [wave[:, 0], wave[:, min(1, wave.shape[1] - 1)]]
     return np.stack([resample(side, rate, RATE) if rate != RATE else side for side in sides], axis=1)
+
+
+def stereo_stem(item: StemReference, files: Mapping[str, Path], frames: int) -> np.ndarray:
+    """Return a stem from its file. Without the file, use the mono copy that was compared."""
+    wave = read_stem(files[item.stem]) if item.stem in files else resample(item.samples, item.rate, RATE)
+    return fit_length(wave, frames)
 
 
 def _encode(wave: np.ndarray, output: str) -> bytes:
@@ -210,6 +217,10 @@ def choose_mixes(parts: Mapping[str, Set[str]], voice: str = "Source voice", sun
     sampled = {part: "sampled" for part, options in parts.items() if "sampled" in options}
     if sampled:
         add("sounds", "MIDI with sounds from the recording", "midi", **sampled)
+    for source, name in _BANK_FREE.items():
+        found = {part: source for part, options in parts.items() if source in options}
+        if found:
+            add(source, name, "midi", **found)
     add("source", "All original stems", "original")
     return mixes
 
@@ -265,7 +276,7 @@ def build_mixer(
 
     def play(edition: Edition, parts: Sequence[str]) -> np.ndarray:
         names = [name for part in parts for name in edition.tracks.get(part, ())]
-        return _fit(edition.play(names), frames) if names else np.zeros((frames, 2), dtype=np.float32)
+        return fit_length(edition.play(names), frames) if names else np.zeros((frames, 2), dtype=np.float32)
 
     backing = play(main, band)
     level = measure_loudness(backing)
@@ -398,12 +409,9 @@ def save_mixer(
     levels: Dict[str, np.ndarray] = {}
 
     def play(names: Sequence[str]) -> np.ndarray:
-        """Add up stems from their files. Without the file, use the mono copy that was compared."""
         total = np.zeros((frames, 2), dtype=np.float32)
         for name in names:
-            item = by_stem[name]
-            wave = read_stem(files[name]) if name in files else resample(item.samples, item.rate, RATE)
-            wave = _fit(wave, frames)
+            wave = stereo_stem(by_stem[name], files, frames)
             levels[name] = measure_levels(wave, RATE)
             total += wave
         return total

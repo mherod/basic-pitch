@@ -920,17 +920,21 @@ def predict_multitrack_and_save(
     match_sounds: bool = True,
     source_sounds: bool = False,
     render_style: str = "default",
+    bank_free: bool = False,
 ) -> None:
     """Save transcriptions. performance_package bundles an A/B review and implies performance and MP3.
 
     With corrections, the package keeps small timing and pitch edits that bring playback closer to
     the recording. A tuning strength of zero leaves pitches alone. With match_sounds, it plays the
     voice and drums with the General MIDI sounds closest to their stems. source_sounds adds a local
-    folder of instruments made from this recording, which stays out of the ZIP. The rock render
-    style also tries other guitar and bass sounds for the same notes.
+    folder of instruments made from this recording, which stays out of the ZIP. bank_free adds a
+    local folder with new drums and bass for any General MIDI player, and with a synth version of
+    every part. The rock render style also tries other guitar and bass sounds for the same notes.
     """
     if source_sounds and not performance_package:
         raise ValueError("Source sounds require a performance package")
+    if bank_free and not performance_package:
+        raise ValueError("A version without a soundfont requires a performance package")
     if render_style != "default" and not (performance_package and corrections):
         raise ValueError("A render style requires a performance package with corrections")
     out_dir = pathlib.Path(output_directory)
@@ -1032,6 +1036,7 @@ def predict_multitrack_and_save(
                 style=render_style,
                 stems_dir=pathlib.Path(stems_dir) if stems_dir else (stems_out or out_dir) / f"{basename}_stems",
                 studies=studies,
+                bank_free=bank_free,
             )
             if scratch is not None:
                 scratch.cleanup()

@@ -320,6 +320,7 @@ def test_recorded_audio_and_its_sounds_stay_out_of_the_archive(tmp_path: Path) -
         ],
         corrections=False,
         source_sounds=True,
+        bank_free=True,
     )
     target = tmp_path / "song_basic_pitch"
     local = {file.relative_to(target).as_posix() for file in target.rglob("*") if file.is_file()}
@@ -327,16 +328,21 @@ def test_recorded_audio_and_its_sounds_stay_out_of_the_archive(tmp_path: Path) -
     private |= {f"sounds/{name}" for name in ("source-sounds.sf2", "source-sounds.mid", "report.json")}
     private |= {f"sounds/{name}-enhanced.mp3" for name in ("mix", "vocals", "drums")}
     private |= {f"mixer/{name}" for name in ("index.html", "original-vocals.mp3", "tracks/vocals-original.js")}
+    private |= {
+        f"bank-free/{name}" for name in ("report.json", "synth/drums.mid", "synth/synth_player.py", "synth.mp3")
+    }
     assert private <= local
     with ZipFile(target / "package.zip") as archive:
         names = set(archive.namelist())
         shared = archive.read("index.html").decode()
     assert {"stems/vocals-midi.mp3", "stems/drums-before.mp3", "review.json"} <= names
-    assert not names & private and not any(name.startswith(("sounds/", "mixer/")) for name in names)
+    assert not names & private and not any(name.startswith(("sounds/", "mixer/", "bank-free/")) for name in names)
     assert "-source.mp3" not in shared and "sounds/" not in shared and 'id="trial"' not in shared
     assert "mixer/" not in shared
     page = (target / "index.html").read_text()
     assert "stems/vocals-source.mp3" in page and "sounds/mix-enhanced.mp3" in page
+    assert "bank-free/synth.mp3" in page and "mixer/index.html#" in page
+    assert "synth" in {mix["key"] for mix in json.loads((target / "mixer" / "mixer.json").read_text())["presets"]}
     assert 'href="mixer/index.html#original">Original vocals + MIDI band</a>' in page
     probes = json.loads((target / "probes.json").read_text())
     outcomes = {probe["probe"]: probe["outcome"] for probe in probes["probes"]}
@@ -352,7 +358,7 @@ def test_recorded_audio_and_its_sounds_stay_out_of_the_archive(tmp_path: Path) -
     assert solo.is_drum and solo.program == kit.program
 
 
-@pytest.mark.parametrize("option", ["--no-corrections", "--no-sound-matching", "--source-sounds"])
+@pytest.mark.parametrize("option", ["--no-corrections", "--no-sound-matching", "--source-sounds", "--bank-free"])
 def test_package_options_need_a_package(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], option: str
 ) -> None:

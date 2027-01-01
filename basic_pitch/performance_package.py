@@ -10,6 +10,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 import numpy as np
 import pretty_midi
 
+from basic_pitch.bank_free import list_auditions, list_editions, rebuild
 from basic_pitch.inference import save_note_events
 from basic_pitch.performance import performance_events
 from basic_pitch.performance_comparison import render_comparison, transcode_source
@@ -18,7 +19,15 @@ from basic_pitch.performance_evaluation import _decode, _select, evaluate_audio
 from basic_pitch.performance_file import write_midi
 from basic_pitch.performance_hits import RATE
 from basic_pitch.performance_mixer import RATE as MIXER_RATE
-from basic_pitch.performance_mixer import Edition, midi_edition, other_guitar, read_stem, save_mixer, stem_files
+from basic_pitch.performance_mixer import (
+    Edition,
+    list_parts,
+    midi_edition,
+    other_guitar,
+    read_stem,
+    save_mixer,
+    stem_files,
+)
 from basic_pitch.performance_page import write_review_page
 from basic_pitch.performance_probes import report_probes
 from basic_pitch.performance_render import play_tracks, render_performances
@@ -236,6 +245,7 @@ def save_package(
     style: str = "default",
     stems_dir: Optional[Path] = None,
     studies: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    bank_free: bool = False,
 ) -> None:
     """Keep the source recording separate from the rendered comparison and its portable archive.
 
@@ -243,7 +253,8 @@ def save_package(
     ways to play a stem, choose sounds, and check every part alone. With corrections, small edits
     are tested as well, and the rock style adds other guitar and bass sounds to them. The mixer
     takes stereo stems from stems_dir. The studies go into the probe report with every edit that
-    was tried. Every exported file describes the final performance.
+    was tried. Every exported file describes the final performance. With bank_free, a local folder
+    holds a General MIDI file with new drums and bass, and a synth version without samples.
     """
     target = _destination(source, output)
     if not after.instruments:
@@ -369,6 +380,13 @@ def save_package(
             options, local_sounds = _save_source_sounds(stage, after, references, evidence, check, stems_dir)
             auditions += options
             others = {"sampled": local_sounds, **others} if local_sounds else others
+        if references and bank_free:
+            print("Rebuilding the drums and bass with stock sounds, and every part with a synth...")
+            folder = stage / "bank-free"
+            level = loudness(_decode(stage / "performance.mp3"), 16000)
+            found = rebuild(stage / "performance.mid", references, stems_dir, source, folder, level_db=level)
+            auditions += list_auditions(found, folder.name)
+            others = {**list_editions(folder, found, list_parts(after, references)), **others}
         if references:
             print("Building a mixer with the original stems...")
             mixer = save_mixer(stage / "mixer", source.stem, after, references, stems_dir, others)

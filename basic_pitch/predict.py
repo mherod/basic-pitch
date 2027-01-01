@@ -227,6 +227,12 @@ def main() -> None:
         "Requires --performance-package.",
     )
     parser.add_argument(
+        "--bank-free",
+        action="store_true",
+        help="Also fit the drums and bass to stock General MIDI sounds, and write every part for a small synth that "
+        "needs no samples. Both stay in a local folder. Requires --performance-package.",
+    )
+    parser.add_argument(
         "--render-style",
         choices=("default", "rock"),
         default="default",
@@ -325,7 +331,7 @@ def main() -> None:
         args.performance = True
         if args.model_serialization is None and args.model_path is None and ONNX_PRESENT:
             args.model_serialization = "onnx"
-    for option in ("no_corrections", "no_sound_matching", "source_sounds"):
+    for option in ("no_corrections", "no_sound_matching", "source_sounds", "bank_free"):
         if getattr(args, option) and not args.performance_package:
             parser.error(f"--{option.replace('_', '-')} requires --performance-package")
     if args.render_style != "default" and (args.no_corrections or not args.performance_package):
@@ -429,6 +435,7 @@ def main() -> None:
                 match_sounds=not args.no_sound_matching,
                 source_sounds=args.source_sounds,
                 render_style=args.render_style,
+                bank_free=args.bank_free,
             )
         else:
             predict_and_save(
