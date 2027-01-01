@@ -5,6 +5,7 @@ from hits that ring with little else around them. The stem itself never plays un
 The samples come from the recording, so keep the kit out of anything you share.
 """
 
+from copy import deepcopy
 from math import gcd
 from typing import Dict, List, Tuple
 
@@ -17,6 +18,7 @@ from basic_pitch.performance_hits import RATE, Hits, measure_hits
 
 _SAMPLE_RATE = 32000
 _LAYERS = 3
+_FIRM = 110  # The velocity of a firm strike. It leaves room for a few that are harder.
 _LONGEST = {35: 0.30, 36: 0.30, 38: 0.28, 39: 0.28, 40: 0.28, 42: 0.12, 44: 0.12, 46: 0.40, 49: 1.4, 51: 0.7, 57: 1.4}
 _HATS = (42, 44, 46)
 _DEEP = (35, 36)
@@ -48,6 +50,28 @@ def _typical(ref: Hits, options: List[int]) -> int:
     return options[int(distance.sum(axis=1).argmin())]
 
 
+def lift_part(part: pretty_midi.Instrument, audio: np.ndarray) -> pretty_midi.Instrument:
+    """Raise the velocities of a sound that is loud in the recording but softly struck in the part.
+
+    General MIDI samples of a kick can be far louder than its hats. A part that makes up for that would
+    give the recorded kick a large gain, and the whole kit would have to be quiet. The audio is at RATE.
+    """
+    result = deepcopy(part)
+    span = RATE // 20
+    peaks = {
+        key: float(np.median([np.abs(audio[a : a + span]).max(initial=0.0) for a in starts]))
+        for key in {note.pitch for note in part.notes}
+        for starts in [[round(note.start * RATE) for note in part.notes if note.pitch == key]]
+    }
+    loudest = max([*peaks.values(), 1e-6])
+    for key, peak in peaks.items():
+        notes = [note for note in result.notes if note.pitch == key]
+        scale = _FIRM * np.sqrt(peak / loudest) / np.percentile([note.velocity for note in notes], 90)
+        for note in notes:
+            note.velocity = int(np.clip(round(note.velocity * max(1.0, scale)), 1, 127))
+    return result
+
+
 def build_kit(part: pretty_midi.Instrument, audio: np.ndarray, sample_rate: int) -> sf2.Preset:
     """Sample one to three hits for each sound the part uses, softer strikes first."""
     if not part.is_drum or not part.notes or not np.any(audio):
@@ -63,7 +87,7 @@ def build_kit(part: pretty_midi.Instrument, audio: np.ndarray, sample_rate: int)
         index = int(np.searchsorted(ref.times, note.start + 1e-6, side="right")) - 1
         loudest[index, note.pitch] = max(note.velocity, loudest.get((index, note.pitch), 0))
 
-    chosen: List[Tuple[int, int, int, int, np.ndarray]] = []
+    chosen: List[Tuple[int, int, int, float, np.ndarray]] = []
     for key in sorted({pitch for _, pitch in loudest}):
         strikes = sorted((velocity, index) for (index, pitch), velocity in loudest.items() if pitch == key)
         # Split by velocity, since equal velocities cannot select different samples.
@@ -99,13 +123,15 @@ def build_kit(part: pretty_midi.Instrument, audio: np.ndarray, sample_rate: int)
             clip[-fade:] *= np.cos(np.linspace(0, np.pi / 2, fade)) ** 2
             velocity = float(np.median([item[0] for item in group]))
             high = 127 if i + 1 == len(groups) else int((group[-1][0] + groups[i + 1][0][0]) // 2)
-            # Players scale level by velocity squared. Compensate, so each layer keeps its recorded loudness.
-            chosen.append((key, low, high, i, clip * (127 / velocity) ** 2))
+            chosen.append((key, low, high, velocity, clip))
             low = high + 1
 
-    scale = 0.95 / max(float(np.abs(clip).max()) for *_, clip in chosen)
+    # Players scale level by velocity squared. Compensate, so each layer keeps its recorded loudness. But
+    # a soft note can sit on a loud hit, and its gain would then leave the rest of the kit quiet.
+    ceiling = max(float(np.abs(clip).max()) for *_, clip in chosen) * (127 / _FIRM) ** 2
     zones = []
-    for key, low, high, _, clip in chosen:
+    for key, low, high, velocity, clip in chosen:
+        scale = 0.95 * min((127 / velocity) ** 2 / ceiling, 1 / max(float(np.abs(clip).max()), 1e-9))
         # The sample ends by itself. A long release lets a short MIDI note play all of it.
         generators = {sf2.RELEASE: sf2.timecents(6.0)}
         if key in _HATS:

@@ -22,13 +22,12 @@ from basic_pitch.performance_mixer import (
     check_mixes,
     check_owners,
     choose_mixes,
-    measure_loudness,
     midi_edition,
     other_guitar,
     save_mixer,
 )
 from basic_pitch.performance_picks import plain_guitar, rock_guitars
-from basic_pitch.performance_stems import StemReference
+from basic_pitch.performance_stems import StemReference, measure_loudness
 from performance_synth import beat, fit, line, melody, play, song
 
 SECONDS = 6.0

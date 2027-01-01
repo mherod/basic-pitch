@@ -41,9 +41,18 @@ NAMES = {
     57: "Crash cymbal 2",
 }
 # Only exchange sounds with the same role, so the pattern still reads as the same groove.
-_ALTERNATES = {36: 35, 38: 40, 42: 44, 46: 49}
+_ALTERNATES: Dict[int, Tuple[int, ...]] = {
+    35: (36,),
+    36: (35,),
+    37: (76, 75),
+    38: (40,),
+    42: (44,),
+    45: (41, 43, 48),
+    46: (49,),
+    70: (69,),
+}
 # The band that best shows how hard each sound was struck.
-_ROLE_BANDS = {35: (0, 1), 36: (0, 1), 37: (2, 3), 38: (1, 2, 3), 39: (2, 3), 40: (1, 2, 3)}
+_ROLE_BANDS = {35: (0, 1), 36: (0, 1), 37: (2, 3), 38: (1, 2, 3), 39: (2, 3), 40: (1, 2, 3), 45: (1, 2)}
 
 
 @dataclass(frozen=True)
@@ -176,10 +185,13 @@ def check_hits(reference: np.ndarray, part: pretty_midi.Instrument) -> Dict[str,
     return {"missing": missing, "unsupported": sorted(unsupported)}
 
 
-def shape_velocities(part: pretty_midi.Instrument, reference: np.ndarray, played: np.ndarray) -> pretty_midi.Instrument:
+def shape_velocities(
+    part: pretty_midi.Instrument, reference: np.ndarray, played: np.ndarray, whole: bool = False
+) -> pretty_midi.Instrument:
     """Strike each hit as hard as the recording suggests, within a narrow range.
 
-    Compare each sound with its own typical level, so its place in the mix does not change.
+    Compare each sound with its own typical level, so its place in the mix does not change. For a new
+    part, compare with the whole kit instead. That also sets how loud each sound is beside the others.
     """
     ref, ours = measure_hits(reference, part), measure_hits(played, part)
     result = deepcopy(part)
@@ -192,12 +204,12 @@ def shape_velocities(part: pretty_midi.Instrument, reference: np.ndarray, played
             a = 10 * np.log10(np.mean(10 ** (ref.levels[i, bands, span] / 10)) + 1e-12)
             b = 10 * np.log10(np.mean(10 ** (ours.levels[i, bands, span] / 10)) + 1e-12)
             changes.setdefault(note.pitch, []).append((note, float(a - b)))
-    for pairs in changes.values():
+    for pairs in [[pair for pairs in changes.values() for pair in pairs]] if whole else changes.values():
         centre = float(np.median([change for _, change in pairs]))
         for note, change in pairs:
             # A synth's level follows the square of velocity. Follow most of the difference, up to 9 dB.
-            step = float(np.clip(0.75 * (change - centre), -9, 9))
-            note.velocity = int(np.clip(round(note.velocity * 10 ** (step / 40)), 20, 127))
+            step = change - centre if whole else float(np.clip(0.75 * (change - centre), -9, 9))
+            note.velocity = int(np.clip(round(note.velocity * 10 ** (step / 40)), 12 if whole else 20, 127))
     return result
 
 
@@ -221,42 +233,48 @@ def audition_kits(
         return []
     ref = measure_hits(reference, part)
 
-    def audition(option: Tuple[int, bool]) -> Dict[str, np.ndarray]:
-        kit, swapped = option
-        trial = _swap(part, _ALTERNATES) if swapped else deepcopy(part)
+    used = {note.pitch for note in part.notes}
+    rounds = max(len(_ALTERNATES.get(key, ())) for key in used)
+
+    def audition(option: Tuple[int, int]) -> Dict[str, np.ndarray]:
+        """Play a kit as it is, then with the first alternative for every sound, then the next."""
+        kit, turn = option
+        trial = _swap(part, {key: others[turn - 1] for key, others in _ALTERNATES.items() if 0 < turn <= len(others)})
         trial.program = kit
         return _differences(ref, measure_hits(play(trial, RATE), part))
 
-    options = [(kit, swapped) for kit in kits for swapped in (False, True)]
+    options = [(kit, turn) for kit in kits for turn in range(rounds + 1)]
     with ThreadPoolExecutor(4) as pool:
         results = dict(zip(options, pool.map(audition, options)))
 
     everything = np.ones(len(ref.times), dtype=bool)
     ranked = []
     for index, kit in enumerate(kits):
-        plain, other = results[kit, False], results[kit, True]
+        plain, *others = (results[kit, turn] for turn in range(rounds + 1))
         summary = _summary(plain, everything, float(np.median(plain["level"])))
         trial = {"program": kit, "sound": KITS.get(kit, f"Kit {kit}"), **summary}
-        candidate = _use_alternates(part, ref, plain, other)
+        candidate = _use_alternates(part, ref, plain, others)
         candidate.program = kit
         ranked.append((_distance(summary) + (0.4 if index else 0.0), index, trial, candidate))
     return [(trial, candidate) for _, _, trial, candidate in sorted(ranked, key=lambda option: option[:2])]
 
 
 def _use_alternates(
-    part: pretty_midi.Instrument, ref: Hits, plain: Dict[str, np.ndarray], other: Dict[str, np.ndarray]
+    part: pretty_midi.Instrument, ref: Hits, plain: Dict[str, np.ndarray], others: Sequence[Dict[str, np.ndarray]]
 ) -> pretty_midi.Instrument:
     """Exchange sounds within a kit. An open hat can hide a crash, so decide that per strike."""
     keys: Dict[int, int] = {}
-    for key, alternate in _ALTERNATES.items():
+    for key, alternates in _ALTERNATES.items():
         chosen = np.array([key in strike for strike in ref.keys])
         if key == 46 or np.count_nonzero(chosen) < 6:
             continue
-        a, b = (_summary(s, chosen, float(np.median(s["level"]))) for s in (plain, other))
-        if _distance(b) < _distance(a) - 0.4:
-            keys[key] = alternate
+        own, *rest = (
+            _distance(_summary(s, chosen, float(np.median(s["level"])))) for s in (plain, *others[: len(alternates)])
+        )
+        if min(rest) < own - 0.4:
+            keys[key] = alternates[int(np.argmin(rest))]
     result = _swap(part, keys)
-    for strike in _crashes(ref, plain, other):
+    for strike in _crashes(ref, plain, others[0]) if others else ():
         for note in result.notes:
             if note.pitch == 46 and 0 <= note.start - ref.times[strike] < _TOGETHER:
                 note.pitch = 49

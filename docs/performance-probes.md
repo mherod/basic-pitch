@@ -40,6 +40,8 @@ make their own sounds.
 | Do hits with one sound share a label, a time and a level? | `performance_strikes` | `test_performance_strikes` |
 | Did a fill return at another level? | `drum_fills` | `test_drum_fills` |
 | Does a kick ring, or a hit swell into the beat? | `performance_rings` | `test_performance_rings` |
+| Is the kick one programmed sample, and what sounds under it? | `pulse_kit` | `test_pulse_kit` |
+| Is a whole kit closer at the same loudness, band by band? | `kit_check` | `test_pulse_kit` |
 | Which voice and kit are closest at the recorded level? | `performance_sounds` | `test_performance_sounds` |
 | Do sampled hits speak early or late? | `performance_sounds` | `test_performance_sounds` |
 | Do electric guitars or a picked bass suit the same notes? | `performance_trials` | `test_performance_trials` |
@@ -57,9 +59,31 @@ The mixer test opens the page in headless Chromium and WebKit browsers when Play
 It plays every preset and compares an exported WAV with the sources. Without a browser, that test is
 skipped.
 
-The kit made from a recording has at most three layers for each key. `soundfont.place_layers` is for
-sampler studies with more of them. It moves the trigger and the root of a zone to an unused key
-together, so the sample keeps its pitch and the General MIDI part keeps its real keys.
+The usual kit made from a recording has at most three layers for each key. A programmed kick allows
+more, up to 39, because each sound can be heard alone once the kick is taken out.
+`soundfont.place_layers` is for sampler studies with more than 127. It moves the trigger and the root
+of a zone to an unused key together, so the sample keeps its pitch and the General MIDI part keeps
+its real keys.
+
+### When the whole drum part is written again
+
+The other drum edits correct one thing at a time. They cannot repair a part that took the click of
+each kick for a snare. `pulse_kit` does, but only for a drum machine or a sampled kick:
+
+1. At least 20 low hits must rise out of silence and keep to the beat of the tempo map.
+2. At least 90% of them must share the waveform of their own kick at the best lag.
+3. The kicks are subtracted. If more than 35% of the low sound is left, the trial stops.
+4. What is left is grouped by sound and named. Every hit keeps its own time and level, so a rest stays
+   empty and a filtered section stays quiet.
+
+`kit_check` then compares the new part with the settled one. Both play at the same loudness, within
+0.35 LU, alone and over the same other parts. The error in seven bands must fall in both places. Attacks,
+coverage, gaps and delay may not get worse in either. Of six local recordings with such a kick, this
+kept the new part once. In the others the attacks, the coverage or the gaps got worse, so the settled
+part stayed.
+
+With `--source-sounds`, the same hits also make a kit with a layer for each clear difference in tone
+or level. It has to pass the same check against the smaller kit.
 
 ## Tried and left out
 

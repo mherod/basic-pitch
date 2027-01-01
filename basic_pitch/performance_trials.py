@@ -19,9 +19,10 @@ from scipy import ndimage, signal
 from basic_pitch import performance_evaluation as ev
 from basic_pitch import performance_gestures as gestures
 from basic_pitch.drum_fills import match_fills
+from basic_pitch.kit_check import KitCheck, objection
 from basic_pitch.performance_attacks import Attack, add_attacks, recover_attacks, restore_pool
 from basic_pitch.performance_file import MELODIC
-from basic_pitch.performance_hits import RATE, compare_hits, hit_match
+from basic_pitch.performance_hits import RATE, audition_kits, compare_hits, hit_match, shape_velocities
 from basic_pitch.performance_horn import perform_horn
 from basic_pitch.performance_picks import rock_guitars, settle_picks, shift_notes, sound_delay
 from basic_pitch.performance_pulses import join_swells
@@ -41,6 +42,7 @@ from basic_pitch.performance_stems import (
     compare_contours,
     followed,
     loudness,
+    measure_loudness,
     play_stem,
     renamed,
     resample,
@@ -55,6 +57,7 @@ from basic_pitch.performance_strikes import (
     split_strikes,
     tally,
 )
+from basic_pitch.pulse_kit import NoPulse, beat_clock, find_pulse_kit, write_part
 
 _MIX = ("timing", "pitch", "coverage")
 _LABELS = {
@@ -87,6 +90,7 @@ EDITS = {
     "Matching hits": "Hits labelled differently from others with the same sound",
     "Repeated fills": "A fill that returns at another level",
     "Fading hits": "Hits whose level drifts from the recording",
+    "Repeated kick": "A programmed kick that can be taken out of the stem to hear the rest of the kit",
     "Kick tails": "The held ring of a tuned kick",
     "Reversed hits": "Tones and noise that swell into a beat",
 }
@@ -641,6 +645,55 @@ def _trace_effects(trials: Trials, references: Sequence[StemReference]) -> List[
     return references
 
 
+def _rebuild_drums(trials: Trials, item: StemReference, part: Track, wide: np.ndarray) -> Track:
+    """Write the drum part again around a programmed kick. Return it if it beats the settled part.
+
+    The other edits correct one thing at a time, so none of them can repair a part that took the
+    click of each kick for a snare. This one changes every hit at once, so it must also pass a
+    stricter check of the whole kit at the same loudness.
+    """
+    midi, count = trials.midi, len(trials.check.ref.active)
+    trial: Dict[str, Any] = {"edit": "Repeated kick", "track": part.name}
+
+    def hear(track: Track, _: int = RATE) -> np.ndarray:
+        return play_stem(midi, [track], count)
+
+    try:
+        kit = find_pulse_kit(wide, beat_clock(midi))
+    except NoPulse as why:
+        trials.report.append({**trial, "accepted": False, "reason": f"Not tried. {why}"})
+        return part
+    check = KitCheck(item, midi, trials.check.recording())
+    old = check.score(midi)
+
+    def finish(
+        option: Tuple[Tuple[Dict[str, Any], Track], bool],
+    ) -> Tuple[Track, Dict[str, Any], Dict[str, Any], Optional[str]]:
+        (found, track), aligned = option
+        track = shape_velocities(track, wide, hear(track), whole=True)
+        if aligned:
+            track = align_strikes(track, wide, hear(track))
+        level = measure_loudness(check.play(_with(midi, [track])), RATE)
+        track = _louder(track, old["lufs"] - level)
+        new = check.score(_with(midi, [track]))
+        return track, found, new, objection(old, new)
+
+    options = audition_kits(write_part(kit.hits, part), wide, hear)[:2]
+    # The hits are already on their own times, and a soft kick can lack the click that alignment follows.
+    with ThreadPoolExecutor(2) as pool:
+        versions = list(pool.map(finish, [(option, aligned) for option in options for aligned in (True, False)]))
+    versions.sort(key=lambda v: (v[3] is not None, v[2]["stem"]["band_error"] + v[2]["mix"]["band_error"]))
+    for track, found, new, reason in versions[:1]:
+        details = {"sound": found["sound"], **tally(part, track), "evidence": kit.report, "lufs": new["lufs"]}
+        scores = {place: {"before": old[place], "after": new[place]} for place in ("stem", "mix")}
+        told = reason or "Closer alone and in the mix, at the same loudness"
+        trials.report.append({**trial, **details, **scores, "accepted": reason is None, "reason": told})
+        if reason is None:
+            trials.midi, trials.heard = _with(midi, [track]), None
+            return track
+    return part
+
+
 def _settle_drums(trials: Trials, references: Sequence[StemReference]) -> List[StemReference]:
     """Correct the times, labels, fills and levels of the drum hits, one kind of change at a time.
 
@@ -668,6 +721,7 @@ def _settle_drums(trials: Trials, references: Sequence[StemReference]) -> List[S
         changes = tally(part, new)
         if any(changes.values()) and trials.attempt(name, solo, [new], changes):
             part = new
+    part = _rebuild_drums(trials, item, part, wide)
     bass = next((resample(r.samples, r.rate, RATE) for r in references if r.stem == "bass"), None)
     played = play_stem(trials.midi, [part], len(ref.active))
     # A new track must stand as far above the kit as its sound does in the stem.

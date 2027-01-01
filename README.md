@@ -308,6 +308,8 @@ recording than General MIDI allows.
 - The drum kit holds a few short hits sampled from the drum stem. MIDI triggers
   every hit. The stem itself never plays underneath. If the samples speak a few
   milliseconds early or late, `source-sounds.mid` moves its hits to match.
+  If the song has a programmed kick, a second kit with more layers is tried, and
+  kept only if it is closer alone and in the full mix at the same loudness.
 
 Both are in `sounds/source-sounds.sf2`, with `source-sounds.mid` to play them and
 their measurements in `report.json`. Keep the kit private unless you have the
@@ -333,6 +335,7 @@ are also tried together.
 | Struck kicks, Hats under kicks | Removes kicks without an attack and adds hits hidden under others. |
 | Hit times, Matching hits | Follows the timing of each drum, and gives hits with the same sound the same label. |
 | Repeated fills, Fading hits | Rebuilds a faint fill from its clear copies, and follows a fade. |
+| Repeated kick | Takes a programmed kick out of the stem, then writes the whole kit again from what each hit sounds like alone. |
 | Kick tails, Reversed hits | Adds the ring of a tuned kick, and hits that swell into a beat. |
 
 Before these edits, the package measures the tempo over the whole song. It checks

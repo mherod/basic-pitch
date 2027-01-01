@@ -20,6 +20,7 @@ from scipy import signal
 
 from basic_pitch import performance_evaluation as ev
 from basic_pitch import performance_stems as stems
+from basic_pitch.kit_check import KitCheck, objection
 from basic_pitch.performance_hits import RATE, audition_kits, compare_hits, hit_match, shape_velocities
 from basic_pitch.performance_picks import shift_notes, sound_delay
 from basic_pitch.performance_render import play_tracks
@@ -31,8 +32,9 @@ from basic_pitch.performance_voice import (
     voice_distance,
     voice_spectra,
 )
+from basic_pitch.pulse_kit import NoPulse, beat_clock, build_pulse_kit, find_pulse_kit, measure_delay
 from basic_pitch.soundfont import Preset, write_soundfont
-from basic_pitch.source_kit import build_kit
+from basic_pitch.source_kit import build_kit, lift_part
 from basic_pitch.source_voice import build_voice
 from basic_pitch.stem_identity import BOWED, STRINGS
 
@@ -56,8 +58,13 @@ class MixCheck:
     """Compare full mixes with the recording, decoded once."""
 
     def __init__(self, source: Path) -> None:
+        self.source = source
         self.wave = ev._decode(source)
         self.ref = ev._features(self.wave)
+
+    def recording(self) -> np.ndarray:
+        """Return the recording in mono at 32 kHz. The features need only half of that."""
+        return ev._decode(self.source, RATE)
 
     def listen(self, midi: Midi, fonts: Sequence[Path] = ()) -> ev._Features:
         wave = stems.resample(play_tracks(midi, midi.instruments, RATE, fonts), RATE, ev._RATE)
@@ -509,15 +516,78 @@ def _settle_samples(midi: Midi, item: stems.StemReference, font: Path, check: Mi
     return midi, report
 
 
+def _layer_hits(
+    midi: Midi,
+    item: stems.StemReference,
+    wide: np.ndarray,
+    backing: np.ndarray,
+    font: Path,
+    voices: Sequence[Preset],
+    check: MixCheck,
+) -> Tuple[Midi, Dict[str, Any]]:
+    """Try a kit with many layers, if a programmed kick lets each sound be heard alone.
+
+    It plays its own part, with the hits found in the stem. It replaces the smaller kit in the
+    font only if it is closer at the same loudness, alone and over the same other parts. Then it
+    takes its level from the recording, if that is closer in the mix too.
+    """
+    old = next(t for t in midi.instruments if t.name in item.after and t.is_drum)
+    try:
+        kit = find_pulse_kit(wide, beat_clock(midi))
+    except NoPulse as why:
+        return midi, {"accepted": False, "reason": f"Not tried. {why}"}
+    preset, part, layers = build_pulse_kit(kit, old)
+    trial_font = font.with_name(f"{font.stem}-layers.sf2")
+    write_soundfont(trial_font, "Basic Pitch source sounds", [*voices, preset])
+    try:
+        heard = KitCheck(item, midi, check.recording(), [font])
+        delay = measure_delay(kit, wide, play_tracks(midi, [part], RATE, [trial_font]))
+        part = shift_notes(part, delay)
+        before = heard.score(midi, [font])
+        # A sample holds its own ring, so a track that adds the ring would play it twice.
+        names = [t.name for t in midi.instruments if t is old or t.name == "Kick tails"]
+        level = stems.measure_loudness(heard.play(swap_tracks(midi, names, [part]), [trial_font]), RATE)
+        volume = next((c.value for c in old.control_changes if c.number == _VOLUME), 100)
+        volume = int(np.clip(round(volume * 10 ** ((before["lufs"] - level) / 40)), 1, 127))
+        candidate = swap_tracks(midi, names, [_set_volume(part, volume)])
+        after = heard.score(candidate, [trial_font])
+        reason = objection(before, after)
+        levels: Dict[str, Any] = {}
+        if reason is None:
+            trial_font.replace(font)
+            placed, found = balance(_set_volume(part, volume), candidate, item, backing, [font])
+            louder = swap_tracks(candidate, [part.name], [placed])
+            own = heard.score(louder, [font])["mix"]
+            if own["band_error"] < after["mix"]["band_error"] and own["timing"] >= after["mix"]["timing"] - 0.001:
+                candidate, levels = louder, {"balanced": {**found, "mix": own}}
+    finally:
+        trial_font.unlink(missing_ok=True)
+    return candidate if reason is None else midi, {
+        **levels,
+        "accepted": reason is None,
+        "reason": reason or "Closer alone and in the mix, at the same loudness",
+        "delay_ms": round(1000 * delay, 2),
+        "layers": layers,
+        "evidence": kit.report,
+        "lufs": after["lufs"],
+        **{place: {"before": before[place], "after": after[place]} for place in ("stem", "mix")},
+    }
+
+
 def build_source_sounds(
-    midi: Midi, references: Sequence[stems.StemReference], font: Path, check: Optional[MixCheck] = None
+    midi: Midi,
+    references: Sequence[stems.StemReference],
+    font: Path,
+    check: Optional[MixCheck] = None,
+    drums: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[Midi], Dict[str, Any]]:
     """Write a local instrument file whose sounds follow this recording, and return MIDI that plays it.
 
     The voice is synthetic. Its vowels follow the singer's measured spectrum, and it holds no
     recorded audio. The drum kit samples single hits from the drum stem. Without the
     instrument file, both parts still play on a General MIDI synth. With a check of the full
-    mix, the sampled hits are also fitted to their stem. That changes only the returned MIDI.
+    mix, the sampled hits are also fitted to their stem, and a kit with more layers is tried.
+    Drums is the mono drum stem at 32 kHz in full quality. The references leave out its top octave.
     """
     by_stem = {item.stem: item for item in references}
     presets: List[Preset] = []
@@ -543,8 +613,11 @@ def build_source_sounds(
             report["vocals"]["skipped"] = str(error)
     if drummer:
         item = by_stem["drums"]
-        presets.append(build_kit(drummer, item.samples, item.rate))
-        replaced.append(("drums", drummer))
+        if drums is None:
+            drums = stems.resample(item.samples, item.rate, RATE)
+        lifted = lift_part(drummer, drums)
+        presets.append(build_kit(lifted, drums, RATE))
+        replaced.append(("drums", lifted))
         report["drums"] = {
             "track": drummer.name,
             "sound": "Single hits sampled from the drum stem",
@@ -567,8 +640,14 @@ def build_source_sounds(
         track, levels = balance(track, result, by_stem[stem], _backing(references, stem), [font])
         report[stem].update(levels)
         result = swap_tracks(result, [track.name], [track])
-    if drummer and check is not None:
-        result, report["drums"]["fitted"] = _settle_samples(result, by_stem["drums"], font, check)
+    if drummer and drums is not None and check is not None:
+        item, voices = by_stem["drums"], [preset for preset in presets if preset.bank != 128]
+        result, report["drums"]["fitted"] = _settle_samples(result, item, font, check)
+        result, report["drums"]["layered"] = _layer_hits(
+            result, item, drums, _backing(references, "drums"), font, voices, check
+        )
+        if report["drums"]["layered"]["accepted"]:
+            report["drums"]["sound"] = "Layered hits sampled from the drum stem"
     return result, report
 
 

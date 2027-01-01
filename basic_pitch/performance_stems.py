@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from math import gcd
 from pathlib import Path
+import re
 import subprocess
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -85,6 +86,18 @@ def loudness(wave: np.ndarray, rate: int) -> float:
     if not power.size or power.max() < 1e-10:
         return -120.0
     return float(10 * np.log10(np.mean(power[power > power.max() / 1000])))
+
+
+def measure_loudness(wave: np.ndarray, rate: int = 44100) -> float:
+    """Return the integrated loudness of mono or stereo audio in LUFS."""
+    channels = str(wave.shape[1] if wave.ndim > 1 else 1)
+    command = ["ffmpeg", "-hide_banner", "-nostdin", "-f", "f32le", "-ar", str(rate), "-ac", channels, "-i", "-"]
+    command += ["-af", "ebur128=framelog=verbose", "-f", "null", "-"]
+    sound = np.ascontiguousarray(wave, dtype="<f4").tobytes()
+    result = subprocess.run(command, input=sound, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    found = re.findall(rb"I:\s+(-?[\d.]+|-inf|nan) LUFS", result.stderr)
+    value = float(found[-1]) if found else -70.0
+    return value if np.isfinite(value) else -70.0
 
 
 def find_leakage(stems: Mapping[str, np.ndarray]) -> Dict[str, np.ndarray]:

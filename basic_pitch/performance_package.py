@@ -16,7 +16,9 @@ from basic_pitch.performance_comparison import render_comparison, transcode_sour
 from basic_pitch.performance_corrections import correct_performance
 from basic_pitch.performance_evaluation import _decode, _select, evaluate_audio
 from basic_pitch.performance_file import write_midi
-from basic_pitch.performance_mixer import Edition, midi_edition, other_guitar, save_mixer
+from basic_pitch.performance_hits import RATE
+from basic_pitch.performance_mixer import RATE as MIXER_RATE
+from basic_pitch.performance_mixer import Edition, midi_edition, other_guitar, read_stem, save_mixer, stem_files
 from basic_pitch.performance_page import write_review_page
 from basic_pitch.performance_probes import report_probes
 from basic_pitch.performance_render import play_tracks, render_performances
@@ -37,6 +39,7 @@ from basic_pitch.performance_stems import (
     encode_audition,
     loudness,
     renamed,
+    resample,
 )
 from basic_pitch.performance_takes import check_riffs, takes_to_check
 from basic_pitch.performance_trials import try_edits
@@ -183,12 +186,15 @@ def _save_source_sounds(
     references: Sequence[StemReference],
     evidence: Mapping[str, StemEvidence],
     check: MixCheck,
+    stems_dir: Optional[Path] = None,
 ) -> Tuple[List[Dict[str, str]], Optional[Edition]]:
     """Add a local instrument made from this recording. Nothing here goes into the ZIP."""
     folder = stage / "sounds"
     folder.mkdir(exist_ok=True)
     font = folder / "source-sounds.sf2"
-    midi, report = build_source_sounds(after, references, font, check)
+    file = stem_files(stems_dir).get("drums")
+    drums = resample(read_stem(file).mean(axis=1), MIXER_RATE, RATE) if file else None
+    midi, report = build_source_sounds(after, references, font, check, drums)
     if midi is None:
         print("No voice or drum part could use sounds from this recording")
         return [], None
@@ -360,7 +366,7 @@ def save_package(
         others = dict([second]) if second else {}
         if check is not None and source_sounds:
             print("Building local sounds from this recording...")
-            options, local_sounds = _save_source_sounds(stage, after, references, evidence, check)
+            options, local_sounds = _save_source_sounds(stage, after, references, evidence, check, stems_dir)
             auditions += options
             others = {"sampled": local_sounds, **others} if local_sounds else others
         if references:

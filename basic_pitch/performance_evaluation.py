@@ -23,7 +23,7 @@ class _Features:
     chroma: np.ndarray
 
 
-def _decode(path: Path) -> np.ndarray:
+def _decode(path: Path, rate: int = _RATE) -> np.ndarray:
     """Use the same decoder for the original, including WebM, and both renders."""
     if not path.is_file():
         raise FileNotFoundError(path)
@@ -42,7 +42,7 @@ def _decode(path: Path) -> np.ndarray:
             "-ac",
             "1",
             "-ar",
-            str(_RATE),
+            str(rate),
             "-f",
             "f32le",
             "pipe:1",

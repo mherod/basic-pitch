@@ -27,8 +27,12 @@ class Check(sounds.MixCheck):
     """Stand in for the decoded recording."""
 
     def __init__(self, wave: np.ndarray) -> None:
+        self.wide = wave
         self.wave = stems.resample(wave, RATE, ev._RATE)
         self.ref = ev._features(self.wave)
+
+    def recording(self) -> np.ndarray:
+        return self.wide
 
 
 @pytest.fixture(autouse=True)

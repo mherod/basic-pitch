@@ -27,7 +27,7 @@ from pretty_midi import PrettyMIDI as Midi
 from basic_pitch.performance_passages import find_cues, measure_levels
 from basic_pitch.performance_picks import plain_guitar, rock_guitars
 from basic_pitch.performance_render import play_tracks
-from basic_pitch.performance_stems import StemReference, resample
+from basic_pitch.performance_stems import StemReference, measure_loudness, resample
 from basic_pitch.tempo_map import song_bpm
 
 RATE = 44100
@@ -119,17 +119,6 @@ def other_guitar(
     return source, midi_edition(song, tracks, {"guitar": label}, like="midi")
 
 
-def measure_loudness(wave: np.ndarray) -> float:
-    """Return the integrated loudness of stereo audio at 44.1 kHz, in LUFS."""
-    command = ["ffmpeg", "-hide_banner", "-nostdin", "-f", "f32le", "-ar", str(RATE), "-ac", "2", "-i", "-"]
-    command += ["-af", "ebur128=framelog=verbose", "-f", "null", "-"]
-    sound = np.ascontiguousarray(wave, dtype="<f4").tobytes()
-    result = subprocess.run(command, input=sound, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    found = re.findall(rb"I:\s+(-?[\d.]+|-inf|nan) LUFS", result.stderr)
-    value = float(found[-1]) if found else -70.0
-    return value if np.isfinite(value) else -70.0
-
-
 def _fit(wave: np.ndarray, frames: int) -> np.ndarray:
     """Return finite stereo audio of a set length."""
     if wave.ndim == 1:
@@ -138,7 +127,13 @@ def _fit(wave: np.ndarray, frames: int) -> np.ndarray:
     return np.pad(np.nan_to_num(wave), ((0, frames - len(wave)), (0, 0)))
 
 
-def _read_stem(path: Path) -> np.ndarray:
+def stem_files(folder: Optional[Path]) -> Dict[str, Path]:
+    """Find the saved stems in a folder by name."""
+    found = sorted(folder.iterdir()) if folder is not None and folder.is_dir() else []
+    return {path.stem.lower(): path for path in found if path.suffix.lower() in (".wav", ".flac")}
+
+
+def read_stem(path: Path) -> np.ndarray:
     """Read a stem at full quality. One channel plays on both sides."""
     import soundfile as sf
 
@@ -398,8 +393,7 @@ def save_mixer(
     stems, tracks = ({part["key"]: part.get(name, []) for part in parts} for name in ("original", "midi"))
     audible = [stem for stem, item in by_stem.items() if np.any(item.samples)]
     check_owners(stems, audible, silent=list(by_stem))
-    found = sorted(stems_dir.iterdir()) if stems_dir is not None and stems_dir.is_dir() else []
-    files = {path.stem.lower(): path for path in found if path.suffix.lower() in (".wav", ".flac")}
+    files = stem_files(stems_dir)
     levels: Dict[str, np.ndarray] = {}
 
     def play(names: Sequence[str]) -> np.ndarray:
@@ -407,7 +401,7 @@ def save_mixer(
         total = np.zeros((frames, 2), dtype=np.float32)
         for name in names:
             item = by_stem[name]
-            wave = _read_stem(files[name]) if name in files else resample(item.samples, item.rate, RATE)
+            wave = read_stem(files[name]) if name in files else resample(item.samples, item.rate, RATE)
             wave = _fit(wave, frames)
             levels[name] = measure_levels(wave, RATE)
             total += wave
