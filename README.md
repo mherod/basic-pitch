@@ -290,7 +290,7 @@ are also tried together.
 | Edit | What it changes |
 | --- | --- |
 | Joined pulses | Joins the pieces of one bass swell, and starts a note again only at a new attack. |
-| Octave of the melody | Moves sung and bass phrases that are an octave from the melody. A strong overtone alone is no reason to move. |
+| Octave of the melody | Moves sung and bass phrases that are an octave from the melody. A strong overtone alone is no reason to move. When a bass often reaches its lowest tracked note and has energy below it, the search continues down to 23 Hz. |
 | Struck notes | Starts picked and struck notes at the attacks in their stem, and allows for the delay of their sound. |
 | Recovered attacks | Restores repeated picks that moved to another stem or became quieter. It never adds notes to a singer. |
 | Second voice | Gives a held harmony its own track when the overtones of the lead cannot explain it. |

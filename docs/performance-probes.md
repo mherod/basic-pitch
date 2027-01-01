@@ -31,6 +31,7 @@ make their own sounds.
 | Does the bass slide? | `performance_slides` | `test_performance_slides` |
 | Is one bass swell one note? | `performance_pulses` | `test_performance_pulses` |
 | Is a note in the octave of the melody? | `performance_register` | `test_performance_register` |
+| Does a bass go below the usual range? | `performance_stems` | `test_performance_stems` |
 | Is there a second voice, or only an overtone? | `performance_register` | `test_performance_register` |
 | Do struck notes start at the attacks, after the delay of their sound? | `performance_picks` | `test_performance_picks` |
 | Did a pick move to another stem or get masked? | `performance_attacks` | `test_performance_attacks` |

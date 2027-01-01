@@ -37,6 +37,33 @@ def _compare(
     return compare_stems(references, midi, midi)
 
 
+def _tones(keys: List[int], levels: Tuple[float, ...]) -> np.ndarray:
+    """Play one second of each key at 16 kHz, with the given level for each partial."""
+    t = np.arange(ev._RATE) / ev._RATE
+    shape = np.minimum(1, np.minimum(t, t[::-1]) / 0.02)
+    roots = [440 * 2 ** ((key - 69) / 12) for key in keys]
+    notes = [sum(a * np.sin(2 * np.pi * f * k * t) for k, a in enumerate(levels, start=1)) * shape for f in roots]
+    return np.asarray(0.2 * np.concatenate(notes), dtype=np.float32)
+
+
+def test_a_very_low_bass_is_followed_below_the_usual_range() -> None:
+    keys = [20, 32, 18, 27, 20, 32]
+    pitch, clear = stems.track_melody(_tones(keys, (1.0, 0.5, 0.3)), "bass")
+    middle = np.concatenate([np.arange(100 * i + 20, 100 * i + 80) for i in range(len(keys))])
+    assert clear[middle].mean() > 0.95
+    assert np.all(np.abs(pitch[middle] - np.repeat(keys, 60)) < 0.5)
+
+
+def test_a_bass_without_sound_below_the_usual_range_keeps_its_pitch() -> None:
+    """A tone also repeats at twice its period. That alone is no lower note."""
+    tones = _tones([23, 23, 30, 30], (1.0, 0.5, 0.3))
+    # Two partials of 20 Hz that are not there, as if a filter had cut everything lower.
+    tones[2 * ev._RATE :] = _tones([20, 20], (0.0, 1.0, 0.8))
+    pitch, clear = stems.track_melody(tones, "bass")
+    assert np.median(pitch[:200][clear[:200]]) == pytest.approx(23, abs=0.3)
+    assert not np.any(clear & (pitch < 22))
+
+
 def _glide() -> pretty_midi.Instrument:
     """Slide up an octave in each of four long notes."""
     lead = line("Gliding lead", [(72, 0.6 + 2 * i, 1.5 + 2 * i) for i in range(4)], 81)

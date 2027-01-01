@@ -10,11 +10,13 @@ import pytest
 from basic_pitch import performance_evaluation as ev
 from basic_pitch import performance_sounds as sounds
 from basic_pitch import performance_stems as stems
+from basic_pitch import performance_trials as trial_module
 from basic_pitch.performance_file import MELODIC
 from basic_pitch.performance_hits import RATE
 from basic_pitch.performance_page import _choices
 from basic_pitch.performance_stems import StemReference
-from basic_pitch.performance_trials import Trials, _Edit, _verdict, try_edits
+from basic_pitch.performance_trials import _MIX as MIX
+from basic_pitch.performance_trials import Trials, _choose_phrases, _Edit, _Solo, _verdict, try_edits
 from performance_synth import TONES, beat, fit, line, melody, play, song
 
 SECONDS = 18.0
@@ -212,6 +214,39 @@ def test_a_phrase_in_the_wrong_octave_moves_and_the_rest_stays() -> None:
     assert edit["stem"]["after"]["melody"] > edit["stem"]["before"]["melody"] + 0.5
     assert sorted((n.start, n.pitch) for n in tracks["Bass"].notes)[0][1] == 40
     assert [n.pitch for n in sorted(tracks["Bass"].notes, key=lambda n: n.start)] == keys
+
+
+def test_bass_notes_below_the_usual_range_come_down_to_their_octave() -> None:
+    """A tracker that stops at 30 Hz hears these notes as something else, so nothing would move them."""
+    keys = [20, 21, 20, 25] * 8
+    right = line("Bass", [(key, 0.5 + 0.5 * i, 0.95 + 0.5 * i) for i, key in enumerate(keys)], 53)
+    wrong = deepcopy(right)
+    for note in wrong.notes[8:16]:
+        note.pitch += 12
+    wave = _solo(right)
+    tracks, _, report = _run(song(wrong), [_reference("bass", wave, "Bass")], wave)
+    (edit,) = _named(report, "Octave of the melody")
+    assert edit["accepted"] and edit["changed"] == 8
+    assert [n.pitch for n in sorted(tracks["Bass"].notes, key=lambda n: n.start)] == keys
+
+
+def test_phrases_that_cost_the_mix_a_little_are_offered_first_and_then_left_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three phrases are better alone. In the mix one gains, one loses a little and one a lot."""
+    old = line("Bass", [(45, 1.0 + 4 * i, 1.5 + 4 * i) for i in range(4)], 53)
+    new = deepcopy(old)
+    for note in new.notes[:3]:
+        note.pitch -= 12
+    mixes = iter([0.8, 0.82, 0.8, 0.785, 0.8, 0.7])
+    monkeypatch.setattr(trial_module, "_verdict", lambda before, after, whole: None)
+    monkeypatch.setattr(trial_module, "_score", lambda ref, heard, blocks: dict.fromkeys(MIX, next(mixes)))
+    monkeypatch.setattr(_Solo, "measure", lambda self, heard, blocks: {})
+    wave = _solo(old)
+    solo = _Solo(("Bass",), ev._features(stems.resample(wave, RATE, ev._RATE)))
+    versions = _choose_phrases(Trials(song(old), Check(wave)), solo, old, new)
+    assert [[n.pitch for n in version.notes] for version in versions] == [[33, 33, 45, 45], [33, 45, 45, 45]]
+    assert [n.pitch for n in old.notes] == [45] * 4
 
 
 def test_an_octave_is_worth_a_small_loss_elsewhere_but_not_a_large_one() -> None:

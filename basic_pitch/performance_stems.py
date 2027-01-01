@@ -31,6 +31,8 @@ from basic_pitch.stem_identity import Passage
 _ROLES = {"vocals": "melody", "bass": "bass", "drums": "drums"}
 _FAINT_DB = -30.0
 _AUDITION_DB = -20.0
+_FLOOR, _DEEP = 30.0, 18.0  # The lowest bass notes to follow, in Hz, usually and in a very low part.
+_CUT_OFF = 24  # A part with this many frames at the usual floor goes below it.
 
 
 @dataclass(frozen=True)
@@ -123,15 +125,8 @@ def _hide(features: ev._Features, hidden: np.ndarray) -> ev._Features:
     return ev._Features(features.active & keep, features.prominent & keep, features.attacks * keep, chroma)
 
 
-def track_melody(wave: np.ndarray, role: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Follow one voice every 10 ms. Return its pitch and the frames where the pitch is clear.
-
-    Octaves that contradict both the melody around them and their own partials are corrected.
-    """
-    whole = wave
-    low, high, width = (30, 330, 2048) if role == "bass" else (80, 1100, 1024)
-    if role == "bass":
-        wave = signal.sosfiltfilt(signal.butter(4, 500, fs=ev._RATE, output="sos"), wave)
+def _follow(wave: np.ndarray, low: float, high: float, width: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the pitch every 10 ms, the frames where it is clear and the frames that are loud enough to hear."""
     count = len(wave) // ev._HOP
     padded = np.pad(wave, (width // 2, width // 2)).astype(np.float32)
     hertz = librosa.yin(padded, fmin=low, fmax=high, sr=ev._RATE, frame_length=width, hop_length=ev._HOP, center=False)[
@@ -142,9 +137,48 @@ def track_melody(wave: np.ndarray, role: str) -> Tuple[np.ndarray, np.ndarray]:
     index = np.clip(index, 0, len(padded) - width)
     a, b = padded[index], padded[index + lag]
     periodic = 2 * np.sum(a * b, axis=1) / (np.sum(a**2 + b**2, axis=1) + 1e-9)
-    energy = ndimage.uniform_filter1d(np.mean(wave[: count * ev._HOP].reshape(-1, ev._HOP) ** 2, axis=1), 3)
-    clear = (periodic > 0.8) & (energy > max(1e-10, float(np.percentile(energy, 95)) / 250))
-    return settle_octaves(whole, (ndimage.median_filter(librosa.hz_to_midi(hertz), 5), clear))
+    energy = _power(wave, 3)
+    loud = energy > max(1e-10, float(np.percentile(energy, 95)) / 250)
+    return ndimage.median_filter(librosa.hz_to_midi(hertz), 5), (periodic > 0.8) & loud, loud
+
+
+def _power(wave: np.ndarray, frames: int) -> np.ndarray:
+    """Return the power every 10 ms, averaged over a number of frames."""
+    count = len(wave) // ev._HOP
+    power = np.mean(wave[: count * ev._HOP].reshape(-1, ev._HOP) ** 2, axis=1)
+    return np.asarray(ndimage.uniform_filter1d(power, frames))
+
+
+def _follow_deep(wave: np.ndarray, pitch: np.ndarray, clear: np.ndarray, loud: np.ndarray) -> np.ndarray:
+    """Add the notes of a very low bass in place, and return the frames where the pitch is now clear.
+
+    Any tone also repeats at twice its period, so a lower floor invites notes an octave too low. Use it
+    only if an audible part keeps running into the usual floor, and only where there is sound below it.
+    """
+    floor = float(librosa.hz_to_midi(_FLOOR)) + 0.5
+    below = signal.sosfiltfilt(signal.butter(4, _FLOOR, fs=ev._RATE, output="sos"), wave)
+    there = _power(below, 11) > 0.1 * np.maximum(_power(wave, 11), 1e-12)
+    stuck = pitch < floor
+    if np.count_nonzero(loud & there & stuck) < _CUT_OFF:
+        return clear
+    deep, sure, _ = _follow(wave, _DEEP, 330, 2048)
+    found = sure & there & (stuck | ~clear) & (deep < floor)
+    pitch[found] = deep[found]
+    return np.asarray(clear | found)
+
+
+def track_melody(wave: np.ndarray, role: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Follow one voice every 10 ms. Return its pitch and the frames where the pitch is clear.
+
+    Octaves that contradict both the melody around them and their own partials are corrected. A bass
+    that goes below the usual range is followed there too.
+    """
+    if role != "bass":
+        pitch, clear, _ = _follow(wave, 80, 1100, 1024)
+        return settle_octaves(wave, (pitch, clear))
+    low = signal.sosfiltfilt(signal.butter(4, 500, fs=ev._RATE, output="sos"), wave)
+    pitch, clear, loud = _follow(low, _FLOOR, 330, 2048)
+    return settle_octaves(wave, (pitch, _follow_deep(low, pitch, clear, loud)))
 
 
 def followed(contour: Mapping[str, Any]) -> float:

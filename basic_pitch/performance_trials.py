@@ -440,21 +440,30 @@ def _settle_register(trials: Trials, references: Sequence[StemReference]) -> Non
         solo = _Solo(tuple(track.name for track in tracks), ev._features(low), line=line, role=role)
         for track in tracks:
             new = settle_register(track, line)
-            if new is not track:
-                chosen, proposed = _choose_phrases(trials, solo, track, new)
-                kept = sum(a.pitch != b.pitch for a, b in zip(track.notes, chosen.notes))
-                # If no phrase passed, report on all of them.
-                details = {"changed": kept or proposed, "proposed": proposed}
-                trials.attempt("Octave of the melody", solo, [chosen if kept else new], details)
+            if new is track:
+                continue
+            versions = []
+            # If no phrase passed, report on all of them.
+            for version in _choose_phrases(trials, solo, track, new) or [new]:
+                details = {"changed": len(_moved(track, version)), "proposed": len(_moved(track, new))}
+                versions.append(trials.alone("Octave of the melody", solo, [version], details))
+            trials.keep([versions])
 
 
-def _choose_phrases(trials: Trials, solo: _Solo, old: Track, new: Track) -> Tuple[Track, int]:
-    """Return the old part with only the moved phrases that measure better, and the number of moved notes."""
-    moved = sorted(
-        (i for i, note in enumerate(old.notes) if note.pitch != new.notes[i].pitch), key=lambda i: old.notes[i].start
-    )
+def _moved(old: Track, new: Track) -> List[int]:
+    """List the notes that have another pitch in the new version of a part."""
+    return [i for i, (a, b) in enumerate(zip(old.notes, new.notes)) if a.pitch != b.pitch]
+
+
+def _choose_phrases(trials: Trials, solo: _Solo, old: Track, new: Track) -> List[Track]:
+    """Return the old part with the moved phrases that measure better alone, then with fewer of them.
+
+    The mix of a few seconds also changes with whatever else plays there. So first allow each phrase
+    a small loss in the mix, as the mix must still be no worse for all of them together. The second
+    version has only the phrases that do no harm one by one.
+    """
     phrases: List[List[int]] = []
-    for i in moved:
+    for i in sorted(_moved(old, new), key=lambda i: old.notes[i].start):
         if phrases and old.notes[i].start - old.notes[phrases[-1][-1]].end < 1:
             phrases[-1].append(i)
         else:
@@ -462,18 +471,23 @@ def _choose_phrases(trials: Trials, solo: _Solo, old: Track, new: Track) -> Tupl
     candidate = _with(trials.midi, [new])
     alone = [solo.hear(solo.play(midi)) for midi in (trials.midi, candidate)]
     mixes = [trials.listen(), trials.check.listen(candidate)]
-    result = copy(old)
-    result.notes = list(old.notes)
+    results = [copy(old), copy(old)]
+    for result in results:
+        result.notes = list(old.notes)
     for phrase in phrases:
         blocks = np.zeros(len(solo.ref.chroma), dtype=bool)
         start, end = old.notes[phrase[0]].start - 0.2, max(old.notes[i].end for i in phrase) + 0.4
         blocks[max(0, int(start * 100) // ev._PITCH_STEP) : int(end * 100) // ev._PITCH_STEP + 1] = True
         before, after = (solo.measure(heard, blocks) for heard in alone)
         mix = [_score(trials.check.ref, heard, blocks) for heard in mixes]
-        if _verdict(before, after, False) is None and _worse(mix[0], mix[1]) is None:
-            for i in phrase:
+        if _verdict(before, after, False) is not None:
+            continue
+        for result, harm in zip(results, (_harm(mix[0], mix[1], 0.03), _worse(mix[0], mix[1]))):
+            for i in phrase if harm is None else ():
                 result.notes[i] = new.notes[i]
-    return result, len(moved)
+    # The second version is a part of the first, so the number of notes tells them apart.
+    sizes = [len(_moved(old, result)) for result in results]
+    return [results[i] for i in range(2) if sizes[i] and sizes[i] not in sizes[:i]]
 
 
 def _strike_notes(trials: Trials, references: Sequence[StemReference]) -> None:
