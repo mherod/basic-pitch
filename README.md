@@ -158,7 +158,9 @@ the song plays. There are buttons for solo and mute, a fader for each part, and
 presets for common mixes. **Save WAV** exports what you hear.
 
 A part plays one source at a time, so the MIDI voice is gone when the original one
-plays. The band is a render of its own without any vocal track. All the stems share
+plays. To hear several together, such as the original drums under the MIDI kit, turn
+on **Layer** for that part. Its sources then share the level of the part equally, and
+each has a level of its own. The band is a render of its own without any vocal track. All the stems share
 one gain, set so that the recorded band is as loud as the MIDI band, and the MIDI
 parts keep their levels. The singer therefore keeps their distance from the band.
 `balance.json` has the measured levels.
@@ -336,6 +338,7 @@ are also tried together.
 | Hit times, Matching hits | Follows the timing of each drum, and gives hits with the same sound the same label. |
 | Repeated fills, Fading hits | Rebuilds a faint fill from its clear copies, and follows a fade. |
 | Repeated kick | Takes a programmed kick out of the stem, then writes the whole kit again from what each hit sounds like alone. |
+| Soft strokes, Noise swells | Adds a quiet brush or shaker, and slow noise, where the recording repeats them. A rest stays empty. |
 | Kick tails, Reversed hits | Adds the ring of a tuned kick, and hits that swell into a beat. |
 
 Before these edits, the package measures the tempo over the whole song. It checks

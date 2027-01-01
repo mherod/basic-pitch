@@ -119,6 +119,37 @@ main{padding-top:13px}.brand{font-size:.67rem;gap:6px}.brand svg{width:27px}.bra
 .buttons{gap:3px}.buttons button{width:31px}.part{font-size:.84rem;gap:4px}.fader output{min-width:42px;font-size:.69rem}
 #play{width:41px;height:41px}.controls{gap:7px}#rewind{width:25px}.row{gap:7px}#presets{flex-basis:100%}
 }
+.buttons .layer-toggle{width:auto;min-width:72px;gap:5px;margin-right:4px;white-space:nowrap;font:600 .81rem/1.1 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#58505f}
+.layer-toggle svg{width:16px;height:16px}
+.buttons .layer-toggle[aria-pressed=true]{color:#fff;background:var(--deck);border-color:var(--deck)}
+.lane.layering{border-color:transparent;padding-bottom:8px}
+.layer-panel{border-radius:12px;background:#f3eeeb;margin:0 0 9px;padding:10px 14px 13px}
+.layer-header{display:flex;align-items:center;gap:5px 14px;flex-wrap:wrap;font-size:.8rem;color:var(--soft)}
+.layer-header strong{font-weight:650;color:var(--ink)}
+.layer-header .layer-note{margin-right:auto}
+.layer-panel button{color:var(--red);font-size:.81rem;border-radius:6px;min-height:32px;padding:2px 4px}
+.layer-panel button:disabled{cursor:default;color:var(--soft)}
+.layer-panel button:hover:not(:disabled){background:#e7ddda}
+.layer-levels{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(242px,100%),1fr));gap:6px 20px}
+.layer-strip{display:flex;align-items:center;gap:8px;min-width:0}
+.layer-strip b{font-size:.82rem;font-weight:600;min-width:72px}
+.layer-strip input{width:0;min-width:54px;flex:1;accent-color:var(--red);height:30px}
+.layer-strip output{color:#58505f;font:550 .75rem ui-monospace,monospace;min-width:46px;text-align:right}
+@media(max-width:960px){
+.lane{display:grid;grid-template-columns:1fr auto minmax(130px,35%);gap:8px 12px}
+.choices{grid-row:2;grid-column:1/-1}.choices button{flex:1}.fader{width:100%}
+}
+@media(max-width:600px){
+.lane{grid-template-columns:minmax(70px,1fr) auto minmax(100px,37%);gap:7px}
+.layer-panel{padding:8px 12px 11px}
+.layer-header{gap:2px 9px}.layer-header .layer-note{order:5;width:100%;margin:0 0 4px}.layer-header strong{margin-right:auto}
+.buttons .layer-toggle{min-width:57px;margin-right:2px;font-size:.78rem;gap:3px}.layer-toggle svg{width:13px;height:13px}
+}
+@media(max-width:400px){
+.lane{grid-template-columns:minmax(66px,1fr) auto minmax(92px,33%);gap:6px}
+.buttons .layer-toggle{min-width:44px;margin-right:0;padding:0 2px;font-size:.75rem}
+.layer-toggle svg{display:none}.fader input{min-width:38px}.part{min-width:0}
+}
 </style>
 </head>
 <body>
@@ -147,14 +178,15 @@ main{padding-top:13px}.brand{font-size:.67rem;gap:6px}.brand svg{width:27px}.bra
 </section>
 <p id="missing" role="status" hidden></p>
 <section id="parts" aria-label="Instrument sources and levels"></section>
-<div class="bar" id="hint"><span>Switch sounds as you listen. M mutes a part. S plays it solo.</span><button id="reset">Reset mix</button></div>
+<div class="bar" id="hint"><span>Switch sounds as you listen, or choose Layer to play several together. M mutes a part. S plays it solo.</span><button id="reset">Reset mix</button></div>
 <details id="notes">
 <summary>About the sounds</summary>
 <p id="note" hidden></p>
 <p><b>Original</b> plays a separated track from the recording. Some other instruments can bleed through. <b>MIDI</b> plays the transcription with General MIDI sounds.</p>
 <p id="sampledNote"><b>Source</b> sounds play the same transcription with an instrument made from this recording. They are not the recording itself.</p>
 <p id="guitarNote"><b>Rock MIDI</b> and <b>Default MIDI</b> play the guitar's notes with another General MIDI sound. You can choose it whatever the measurements preferred.</p>
-<p>Select a passage and turn on Loop to compare it. Without a selection, Loop repeats the next eight seconds. Save WAV exports the full song with your current sound, level, mute and solo choices. Keep this page alongside its tracks folder.</p>
+<p><b>Layer</b> plays several sounds of one part together. Choose them or use Add all, then set each level. The part shares its level equally between the active sounds before your adjustments. Turn Layer off to keep the first one. M, S and the main fader still control the whole part.</p>
+<p>Select a passage and turn on Loop to compare it. Without a selection, Loop repeats the next eight seconds. Save WAV exports the full song with your current sounds, layers, levels, mutes and solos. Keep this page alongside its tracks folder.</p>
 <div id="files" class="files"></div>
 </details>
 </main>
@@ -170,7 +202,7 @@ const timecode=t=>clock(t)+"."+String(Math.floor(10*t)%10);
 const palette=["#b54034","#bd642e","#835b9d","#45776d","#666280","#776435"];
 const state={};
 const ui={};
-const cache=new Map(), arrivals=new Map();
+const cache=new Map(), arrivals=new Map(), decoding=new Set();
 let ctx, decoder, bus, playing=false, atTime=0, cursor=0, loop=null, version=0;
 let chosen=cfg.presets[0], scheduled=new Map(), drawId=0;
 let loading=false, exporting=false, playbackError=false;
@@ -188,6 +220,97 @@ function audible(key){
 function level(key){
   return audible(key)?Math.pow(10,state[key].db/20):0;
 }
+function modes(s){
+  return s.layers?Object.keys(s.layers):[s.mode];
+}
+function active(s,mode){
+  return s.layers?Object.hasOwn(s.layers,mode):mode===s.mode;
+}
+// Layers share the level of their part, so two identical sources add back to one.
+function layerLevel(s,mode){
+  return s.layers?Math.pow(10,s.layers[mode]/20)/modes(s).length:1;
+}
+function choose(key,mode){
+  const s=state[key];
+  if(!s.layers)s.mode=mode;
+  else if(!active(s,mode))s.layers[mode]=0;
+  else if(modes(s).length>1){
+    delete s.layers[mode];
+    if(s.mode===mode)s.mode=modes(s)[0];
+  }
+  s.mute=false;
+  sync();
+}
+function layerControls(r,v){
+  const toggle=document.createElement("button");
+  toggle.className="layer-toggle";
+  toggle.innerHTML='<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 8 9-5 9 5-9 5Z M3 12l9 5 9-5 M3 16l9 5 9-5"/></svg><span>Layer</span>';
+  toggle.setAttribute("aria-label","Layer "+r.label+" sources");
+  toggle.hidden=Object.keys(v.options).length<2;
+  const panel=document.createElement("section");
+  panel.id="layers-"+r.key;
+  panel.className="layer-panel";
+  panel.setAttribute("aria-label",r.label+" layers");
+  panel.innerHTML='<div class="layer-header"><strong aria-live="polite"></strong><span class="layer-note"></span><button class="all-sources">Add all</button><button class="equal-layers">Equal levels</button></div><div class="layer-levels"></div>';
+  toggle.setAttribute("aria-controls",panel.id);
+  v.lane.querySelector(".buttons").prepend(toggle);
+  toggle.onclick=()=>{
+    const s=state[r.key];
+    s.layers=s.layers?null:{[s.mode]:0};
+    sync();
+  };
+  const count=panel.querySelector("strong"),note=panel.querySelector(".layer-note");
+  const add=panel.querySelector(".all-sources"),equal=panel.querySelector(".equal-layers");
+  add.setAttribute("aria-label","Add all "+r.label+" sources");
+  equal.setAttribute("aria-label","Reset "+r.label+" layer levels");
+  add.onclick=()=>{
+    const s=state[r.key];
+    for(const mode of Object.keys(v.options))s.layers[mode]??=0;
+    s.mute=false;
+    sync();
+  };
+  equal.onclick=()=>{
+    const s=state[r.key];
+    for(const mode of modes(s))s.layers[mode]=0;
+    adjust();
+  };
+  const strips={};
+  for(const mode of Object.keys(v.options)){
+    const name=r.sources[mode].label;
+    const strip=document.createElement("label");
+    strip.className="layer-strip";strip.dataset.layer=mode;
+    strip.innerHTML='<b></b><input type="range" min="-36" max="6" value="0" step="1"><output>0 dB</output>';
+    strip.querySelector("b").textContent=name;
+    const input=strip.querySelector("input");
+    input.setAttribute("aria-label",r.label+" · "+name+" layer level in decibels");
+    input.oninput=()=>{state[r.key].layers[mode]=Number(input.value);adjust()};
+    input.ondblclick=()=>{state[r.key].layers[mode]=0;adjust()};
+    strips[mode]={strip,input,reading:strip.querySelector("output")};
+    panel.querySelector(".layer-levels").append(strip);
+  }
+  v.showLayers=s=>{
+    const on=!!s.layers,n=modes(s).length,total=Object.keys(strips).length;
+    v.lane.classList.toggle("layering",on);
+    toggle.setAttribute("aria-pressed",on);
+    toggle.setAttribute("aria-expanded",on);
+    toggle.title=on?"Use only "+r.sources[s.mode].label:"Play several "+r.label.toLowerCase()+" sources together";
+    panel.hidden=!on;
+    if(!on)return;
+    const text=n+" of "+total+" sources";
+    if(count.textContent!==text)count.textContent=text;
+    note.textContent=n===1?"Select more sounds above.":"Level shared equally. Turn off Layer to keep "+r.sources[s.mode].label+".";
+    add.disabled=n===total;
+    for(const [mode,{strip,input,reading}] of Object.entries(strips)){
+      strip.hidden=!active(s,mode);
+      if(strip.hidden)continue;
+      const db=s.layers[mode];
+      input.value=db;
+      reading.textContent=(db>0?"+":"")+db+" dB";
+      input.setAttribute("aria-valuetext",reading.textContent);
+    }
+  };
+  return panel;
+}
 function readyText(){
   if(!rows.some(r=>audible(r.key)))return "All parts are muted.";
   if(loop)return "Looping "+timecode(loop[0])+" – "+timecode(loop[1]);
@@ -196,7 +319,8 @@ function readyText(){
 function update(){
   for(const r of rows){
     const s=state[r.key], v=ui[r.key];
-    for(const [name,button] of Object.entries(v.options))button.setAttribute("aria-pressed",s.mode===name);
+    for(const [name,button] of Object.entries(v.options))button.setAttribute("aria-pressed",active(s,name));
+    v.showLayers(s);
     for(const field of ["mute","solo"])v[field].setAttribute("aria-pressed",s[field]);
     v.lane.classList.toggle("silent",!audible(r.key));
     v.trim.value=s.db;
@@ -205,7 +329,8 @@ function update(){
   }
   const exact=cfg.presets.find(p=>rows.every(r=>{
     const s=state[r.key];
-    return !s.solo&&s.db===0&&(s.mute?null:s.mode)===p.parts[r.key];
+    const plain=!s.layers||(modes(s).length===1&&s.layers[s.mode]===0);
+    return !s.solo&&s.db===0&&plain&&(s.mute?null:s.mode)===p.parts[r.key];
   }));
   $("preset").value=exact?exact.key:"custom";
   // Say which parts a mix leaves out because nothing can play them that way.
@@ -320,20 +445,23 @@ function load(info){
     cache.delete(info.id); cache.set(info.id,existing);
     return existing;
   }
-  const promise=decode(info).catch(error=>{cache.delete(info.id);throw error});
+  decoding.add(info.id);
+  const promise=decode(info).catch(error=>{cache.delete(info.id);throw error}).finally(()=>decoding.delete(info.id));
   cache.set(info.id,promise);
   return promise;
 }
+// Decoded audio is large. Keep what plays or fades, and two more unless the song is long or has layers.
 function prune(){
-  const active=new Set(rows.map(r=>r.sources[state[r.key].mode].id));
+  const used=new Set([...selected(),...scheduled.values()].map(x=>x.info.id));
+  const spare=used.size>rows.length||duration>300?0:2;
   for(const key of cache.keys()){
-    if(cache.size<=rows.length+2)break;
-    if(!active.has(key))cache.delete(key);
+    if(cache.size<=used.size+spare)break;
+    if(!used.has(key)&&!decoding.has(key))cache.delete(key);
   }
 }
 // Warm the likely vocal comparison while the current sources play.
 function warmVoice(token){
-  if(token!==version||!playing||exporting)return;
+  if(token!==version||!playing||exporting||duration>300||selected().length>rows.length)return;
   const vocals=rows.find(r=>r.key==="vocals");
   if(!vocals)return;
   const versionToTry=state.vocals.mode==="original"?"midi":"original";
@@ -341,7 +469,13 @@ function warmVoice(token){
   if(info&&!cache.has(info.id))load(info).then(prune).catch(()=>{});
 }
 function selected(){
-  return rows.map(r=>({key:r.key,info:r.sources[state[r.key].mode],level:level(r.key)}));
+  return rows.flatMap(r=>{
+    const s=state[r.key];
+    return modes(s).map(mode=>({
+      key:mode===s.mode?r.key:r.key+"/"+mode,part:r.key,
+      info:r.sources[mode],level:level(r.key)*layerLevel(s,mode),
+    }));
+  });
 }
 async function fetchSet(items,token){
   const result=[];
@@ -367,11 +501,17 @@ function releaseAll(){
   if(ctx)for(const n of scheduled.values())fade(n,ctx.currentTime);
   scheduled.clear();
 }
-function adjust(){
-  if(ctx)for(const [key,node] of scheduled){
-    const v=level(key)*node.info.gain;
-    const t=Math.max(ctx.currentTime,node.start+.019);
-    node.vol.gain.setTargetAtTime(v,t,.009);
+function adjust(when=ctx?.currentTime||0){
+  const live=new Map(selected().map(x=>[x.info.id,x.level]));
+  if(ctx)for(const node of scheduled.values()){
+    if(!live.has(node.info.id))continue;
+    const value=live.get(node.info.id)*node.info.gain;
+    if(node.target===value)continue;
+    const g=node.vol.gain,t=Math.max(when,node.start+.019);
+    if(g.cancelAndHoldAtTime)g.cancelAndHoldAtTime(t);
+    else{g.cancelScheduledValues(t);g.setValueAtTime(g.value,t)}
+    g.linearRampToValueAtTime(value,t+.018);
+    node.target=value;
   }
   playbackError=false;
   update();
@@ -379,11 +519,13 @@ function adjust(){
 async function sync(restart=false){
   const token=++version;
   playbackError=false;
-  if(!playing){update();paint();return}
-  const missing=selected().filter(x=>restart||scheduled.get(x.key)?.info.id!==x.info.id);
-  if(!missing.length){loading=false;adjust();return}
-  loading=true;
-  tell(missing.length===1?"Loading "+missing[0].key+"…":"Preparing "+missing.length+" tracks…");
+  if(!playing){prune();update();paint();return}
+  const wanted=selected();
+  const missing=wanted.filter(x=>restart||scheduled.get(x.key)?.info.id!==x.info.id);
+  const removed=[...scheduled.keys()].filter(key=>!wanted.some(x=>x.key===key));
+  if(!missing.length&&!removed.length){loading=false;adjust();return}
+  loading=missing.length>0;
+  if(loading)tell(missing.length===1?"Loading "+missing[0].part+"…":"Preparing "+missing.length+" tracks…");
   update();
   try{
     const ready=await fetchSet(missing,token);
@@ -392,6 +534,12 @@ async function sync(restart=false){
     if(atTime===null||restart)atTime=when;
     const p=Math.round(position(when)*cfg.rate);
     if(p>=cfg.frames&&!loop){pause();cursor=0;paint();return}
+    // The old mix plays until every new sound is ready. Then all of them change at the same time.
+    const live=new Map(selected().map(x=>[x.info.id,x.level]));
+    for(const key of removed){
+      fade(scheduled.get(key),when);
+      scheduled.delete(key);
+    }
     for(const {key,info,data} of ready){
       const old=scheduled.get(key);
       const src=ctx.createBufferSource(),vol=ctx.createGain();
@@ -404,15 +552,16 @@ async function sync(restart=false){
       }
       const offset=(data.first+p)/cfg.rate;
       vol.gain.setValueAtTime(0,when);
-      vol.gain.linearRampToValueAtTime(level(key)*info.gain,when+(old ? .018 : .006));
+      const target=live.get(info.id)*info.gain;
+      vol.gain.linearRampToValueAtTime(target,when+.018);
       if(old)fade(old,when);
       if(loop)src.start(when,offset);
       else src.start(when,offset,(cfg.frames-p)/cfg.rate);
-      scheduled.set(key,{src,vol,info,start:when,frame:p});
+      scheduled.set(key,{src,vol,info,start:when,frame:p,target});
     }
     loading=false;
     prune();
-    adjust();
+    adjust(when);
     setTimeout(()=>warmVoice(token),180);
   }catch(e){
     if(token!==version)return;
@@ -450,9 +599,8 @@ function pick(preset){
   chosen=preset;
   for(const r of rows){
     const mode=preset.parts[r.key];
-    state[r.key]={mode:mode||("midi" in r.sources?"midi":Object.keys(r.sources)[0]),mute:!mode,solo:false,db:0};
+    state[r.key]={mode:mode||("midi" in r.sources?"midi":Object.keys(r.sources)[0]),mute:!mode,solo:false,db:0,layers:null};
   }
-  if(playing)adjust();
   sync();
 }
 
@@ -551,10 +699,7 @@ function build(){
       b.dataset.source=mode;
       b.textContent=r.sources[mode].label;
       b.title=r.label+" · "+r.sources[mode].label;
-      b.onclick=()=>{
-        const s=state[r.key];s.mode=mode;s.mute=false;
-        sync();
-      };
+      b.onclick=()=>choose(r.key,mode);
       control.options[mode]=b;
       lane.querySelector(".choices").append(b);
     }
@@ -574,7 +719,7 @@ function build(){
     control.trim.setAttribute("aria-label",r.label+" level in decibels");
     control.trim.oninput=()=>{state[r.key].db=Number(control.trim.value);adjust()};
     control.trim.ondblclick=()=>{state[r.key].db=0;adjust()};
-    $("parts").append(lane);
+    $("parts").append(lane,layerControls(r,control));
   }
   $("sampledNote").hidden=!rows.some(r=>"sampled" in r.sources);
   $("guitarNote").hidden=!rows.some(r=>"rock" in r.sources||"default" in r.sources);

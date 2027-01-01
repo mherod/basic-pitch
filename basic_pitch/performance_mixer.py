@@ -2,7 +2,8 @@
 
 Each part has a source of its own: the separated stems, the MIDI, or another sound for the same
 notes. Only the chosen source plays, so an original vocal replaces the MIDI voice and never
-doubles it. For that, every stem and every track belongs to exactly one part.
+doubles it. For that, every stem and every track belongs to exactly one part. A listener can still
+layer the sources of a part, and then they share its level.
 
 A source that plays the whole song keeps its own balance. It gets one gain, set so that its band is
 as loud as the MIDI band. A recorded voice therefore stands as far above either band as it does in

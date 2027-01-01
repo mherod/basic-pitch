@@ -41,6 +41,8 @@ make their own sounds.
 | Did a fill return at another level? | `drum_fills` | `test_drum_fills` |
 | Does a kick ring, or a hit swell into the beat? | `performance_rings` | `test_performance_rings` |
 | Is the kick one programmed sample, and what sounds under it? | `pulse_kit` | `test_pulse_kit` |
+| Does a soft brush or shaker repeat where the part is silent? | `soft_strokes` | `test_soft_strokes` |
+| Does noise swell more than once without a note? | `performance_rings` | `test_soft_strokes` |
 | Is a whole kit closer at the same loudness, band by band? | `kit_check` | `test_pulse_kit` |
 | Which voice and kit are closest at the recorded level? | `performance_sounds` | `test_performance_sounds` |
 | Do sampled hits speak early or late? | `performance_sounds` | `test_performance_sounds` |
@@ -48,6 +50,7 @@ make their own sounds.
 | Is an edit closer alone and in the mix? | `performance_trials` | `test_performance_trials` |
 | Do saved files keep their channels and bend ranges? | `performance_file` | `test_performance_file` |
 | Does the mixer keep one clock and the recorded balance? | `performance_mixer` | `test_performance_mixer` |
+| Do layered sources of one part start together and share its level? | `performance_mixer` | `test_performance_mixer` |
 | Can a listener still choose the guitar sound that was not kept? | `performance_mixer` | `test_performance_mixer` |
 | Does each stem and track have one fader, and does a mix name what it leaves out? | `performance_mixer` | `test_performance_mixer` |
 | Which passages show a change of sound? | `performance_passages` | `test_performance_passages` |
@@ -84,6 +87,23 @@ part stayed.
 
 With `--source-sounds`, the same hits also make a kit with a layer for each clear difference in tone
 or level. It has to pass the same check against the smaller kit.
+
+### When soft strokes are added
+
+A quiet brush hardly moves the usual measurements, so a missing one is easy to overlook and a false one
+is easy to add. `soft_strokes` asks for more evidence:
+
+1. High strokes that sound alone in the drum stem, where the part is silent, teach one waveform. Every
+   fourth of them is held out.
+2. That waveform is searched for in the stem and in the recording. The recording is used only if it
+   confirms the strokes in the stem and has as many. A weak match needs a clear neighbour, and at least
+   twelve strokes must be found.
+3. The strokes take their own times and levels. If the part already plays some of them on one key, the
+   others take that key too, as long as it passes the check.
+4. The high bands must come closer at the strokes and at the ones held out. They may not get further away
+   between the strokes, so a rest cannot fill up. The `kit_check` limits apply as well.
+
+Slow noise swells need at least three copies with the same waveform, each missing from the part.
 
 ## Tried and left out
 

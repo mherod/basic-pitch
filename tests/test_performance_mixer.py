@@ -1,11 +1,12 @@
 """Each part has one source at a time, on one clock, at the level it has in the song. All sounds are synthetic."""
 
 import base64
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Sequence, Tuple
 
 import numpy as np
 import pretty_midi
@@ -311,12 +312,10 @@ def test_a_title_cannot_end_the_script(tmp_path: Path) -> None:
     assert title not in page and "\\u003c/script>" in page and "__SESSION__" not in page
 
 
-@needs_ffmpeg
-@pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_a_browser_plays_every_source_on_one_clock(tmp_path: Path, engine: str) -> None:
-    """Open the page from disk, try every mix and compare an exported WAV with the sources."""
+@contextmanager
+def _open(folder: Path, engine: str) -> Iterator[Any]:
+    """Open the page of a mixer from disk. Skip the test without a browser, and fail it after a script error."""
     playwright = pytest.importorskip("playwright.sync_api")
-    folder, page_data, _ = _build(tmp_path, sounds=True)
     with playwright.sync_playwright() as runtime:
         try:
             browser = getattr(runtime, engine).launch()
@@ -326,40 +325,125 @@ def test_a_browser_plays_every_source_on_one_clock(tmp_path: Path, engine: str) 
         errors: List[str] = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto((folder / "index.html").as_uri())
+        yield page
+        browser.close()
+    assert not errors
+
+
+def _wait(page: Any) -> None:
+    """Wait until exactly the chosen sources play at their levels."""
+    page.wait_for_function(
+        """playbackError || (playing && !loading && scheduled.size === selected().length && selected().every(x => {
+            const node = scheduled.get(x.key);
+            return node?.info.id === x.info.id && Math.abs(node.vol.gain.value - x.level * x.info.gain) < .002;
+        }))"""
+    )
+    assert not page.evaluate("playbackError"), page.evaluate("$('status').textContent")
+
+
+def _check_export(page: Any, folder: Path, chosen: Sequence[Tuple[Mapping[str, Any], float]]) -> None:
+    """Compare a WAV saved by the page with the sum of some sources at some levels."""
+    with page.expect_download() as download:
+        page.click("#save")
+    download.value.save_as(str(folder.parent / "mix.wav"))
+    wave, rate = sf.read(str(folder.parent / "mix.wav"), dtype="float32", always_2d=True)
+    mixed = 0.92 * np.sum([level * _unpack(folder, source) for source, level in chosen], axis=0)
+    mixed *= min(1.0, 0.96 / float(np.max(np.abs(mixed))))
+    assert rate == RATE and wave.shape == mixed.shape
+    lag = int(np.argmax(signal.correlate(wave[:, 0], mixed[:, 0], method="fft"))) - len(mixed) + 1
+    assert lag == 0 and np.std(wave - mixed) < 0.02 * np.std(mixed)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_browser_plays_every_source_on_one_clock(tmp_path: Path, engine: str) -> None:
+    """Try every mix and compare an exported WAV with the sources."""
+    folder, page_data, _ = _build(tmp_path, sounds=True)
+    with _open(folder, engine) as page:
         for width in (320, 820, 1100):
             page.set_viewport_size({"width": width, "height": 800})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
         choices = "[...document.querySelectorAll('[data-part=vocals] .choices button')].map(b => b.textContent)"
         assert page.evaluate(choices) == ["Original", "MIDI", "Source voice"]
-
-        def ready() -> None:
-            page.wait_for_function("playbackError || (playing && !loading && scheduled.size === rows.length)")
-            assert not page.evaluate("playbackError"), page.evaluate("$('status').textContent")
-            assert page.evaluate("selected().every(x => scheduled.get(x.key).info.id === x.info.id)")
-
         page.click("#play")
-        ready()
+        _wait(page)
         assert page.evaluate("new Set([...scheduled.values()].map(node => node.start)).size") == 1
         page.click("#loop")
         for mix in page_data["presets"]:
             page.select_option("#preset", value=mix["key"])
-            ready()
+            _wait(page)
             silent = [part for part, source in mix["parts"].items() if source is None]
             assert page.evaluate("rows.filter(r => level(r.key) === 0).map(r => r.key)") == silent
             assert page.is_visible("#missing") == bool(mix["missing"])
             assert ("Added effects" in str(page.text_content("#missing"))) == ("unassigned" in mix["missing"])
         page.click("#play")
         page.select_option("#preset", value="original")
-        with page.expect_download() as download:
-            page.click("#save")
-        download.value.save_as(str(tmp_path / "mix.wav"))
-        browser.close()
-    assert not errors
-    wave, rate = sf.read(str(tmp_path / "mix.wav"), dtype="float32", always_2d=True)
+        sources = _sources(page_data)
+        _check_export(page, folder, [(sources[part][s], 1) for part, s in page_data["presets"][0]["parts"].items()])
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_layers_of_one_part_share_its_level_and_change_together(tmp_path: Path, engine: str) -> None:
+    folder, page_data, _ = _build(tmp_path, sounds=True)
     sources = _sources(page_data)
-    chosen = page_data["presets"][0]["parts"]
-    mixed = 0.92 * np.sum([_unpack(folder, sources[part][source]) for part, source in chosen.items()], axis=0)
-    mixed *= min(1.0, 0.96 / float(np.max(np.abs(mixed))))
-    assert rate == RATE and wave.shape == mixed.shape
-    lag = int(np.argmax(signal.correlate(wave[:, 0], mixed[:, 0], method="fft"))) - len(mixed) + 1
-    assert lag == 0 and np.std(wave - mixed) < 0.02 * np.std(mixed)
+    with _open(folder, engine) as page:
+
+        def levels(part: str) -> Dict[str, float]:
+            return {x["info"]["id"]: x["level"] for x in page.evaluate("selected()") if x["part"] == part}
+
+        def press(part: str, button: str) -> None:
+            page.click(f"[data-part={part}] {button}")
+
+        def slide(target: str, value: int) -> None:
+            page.locator(target).evaluate("(e, v) => {e.value = v; e.dispatchEvent(new Event('input'))}", value)
+
+        # A part with one source has nothing to layer.
+        assert not page.is_visible("[data-part=unassigned] .layer-toggle")
+        press("vocals", ".layer-toggle")
+        page.click("#layers-vocals .all-sources")
+        press("drums", ".layer-toggle")
+        press("drums", "[data-source=original]")
+        voices = {sources["vocals"][s]["id"]: pytest.approx(1 / 3) for s in ("original", "midi", "sampled")}
+        kits = {sources["drums"][s]["id"]: 0.5 for s in ("midi", "original")}
+        assert levels("vocals") == voices and levels("drums") == kits
+        assert page.input_value("#preset") == "custom"
+        hidden = "[...document.querySelectorAll('.lane button,.layer-panel button,.layer-strip:not([hidden])')]"
+        for width in (320, 375, 400, 600, 820, 960, 1100):
+            page.set_viewport_size({"width": width, "height": 800})
+            cut = f"{hidden}.filter(e => e.offsetWidth && (e.getBoundingClientRect().right > innerWidth + .5"
+            cut += " || e.scrollWidth > e.clientWidth + 2)).map(e => e.outerHTML)"
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+            assert page.evaluate(cut) == [], width
+        page.click("#play")
+        _wait(page)
+        # Every source starts at one time and one sample, and a removed one leaves the others alone.
+        assert page.evaluate("new Set([...scheduled.values()].map(n => n.start + '/' + n.frame)).size") == 1
+        press("vocals", "[data-source=sampled]")
+        _wait(page)
+        assert list(levels("vocals").values()) == [0.5, 0.5]
+        press("vocals", "[data-source=sampled]")
+        # A quick change of mind must not bring an old layer back.
+        page.evaluate("for (let i = 0; i < 4; i++) ui.drums.options.original.click()")
+        _wait(page)
+        slide("#layers-vocals [data-layer=midi] input", -8)
+        slide("[data-part=vocals] .fader input", -3)
+        press("bass", ".mute")
+        _wait(page)
+        expected = {"original": 10 ** (-3 / 20) / 3, "midi": 10 ** (-11 / 20) / 3, "sampled": 10 ** (-3 / 20) / 3}
+        assert levels("vocals") == {sources["vocals"][s]["id"]: pytest.approx(v) for s, v in expected.items()}
+        page.click("#play")
+        chosen = [(sources["vocals"][s], level) for s, level in expected.items()]
+        chosen += [(sources["drums"][s], 0.5) for s in ("midi", "original")]
+        _check_export(page, folder, [*chosen, (sources["unassigned"]["midi"], 1)])
+        press("vocals", ".solo")
+        assert all(bool(x["level"]) == (x["part"] == "vocals") for x in page.evaluate("selected()"))
+        # The last layer stays, and turning layers off keeps the first one that was chosen.
+        press("drums", "[data-source=midi]")
+        press("drums", "[data-source=original]")
+        assert list(levels("drums")) == [sources["drums"]["original"]["id"]]
+        press("vocals", ".layer-toggle")
+        assert list(levels("vocals")) == [sources["vocals"]["original"]["id"]]
+        page.click("#reset")
+        assert page.input_value("#preset") == page_data["presets"][0]["key"]
+        assert page.evaluate("Object.values(state).every(s => !s.layers && !s.solo && !s.mute && s.db === 0)")
