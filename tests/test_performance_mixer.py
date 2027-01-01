@@ -14,7 +14,20 @@ import soundfile as sf
 from scipy import signal
 
 from basic_pitch import performance_mixer as mixer
-from basic_pitch.performance_mixer import LEAD, MARK, RATE, SourceSounds, choose_mixes, measure_loudness, save_mixer
+from basic_pitch.performance_mixer import (
+    LEAD,
+    MARK,
+    RATE,
+    check_mixer,
+    check_mixes,
+    check_owners,
+    choose_mixes,
+    measure_loudness,
+    midi_edition,
+    other_guitar,
+    save_mixer,
+)
+from basic_pitch.performance_picks import plain_guitar, rock_guitars
 from basic_pitch.performance_stems import StemReference
 from performance_synth import beat, fit, line, melody, play, song
 
@@ -64,9 +77,10 @@ def _build(tmp_path: Path, stems: bool = False, sounds: bool = False) -> Tuple[P
             stems_dir = tmp_path / "stems"
             stems_dir.mkdir(exist_ok=True)
             sf.write(str(stems_dir / f"{stem}.wav"), np.stack([wave, 0.5 * wave], axis=1), RATE, subtype="FLOAT")
-    local = SourceSounds(midi, tmp_path / "x.sf2", {"vocals": "Source voice"}) if sounds else None
+    voice = {"vocals": owners["vocals"]}
+    local = midi_edition(midi, voice, {"vocals": "Source voice"}, tmp_path / "x.sf2", like="original")
     folder = tmp_path / "mixer"
-    page = save_mixer(folder, "Song", midi, references, stems_dir, local)
+    page = save_mixer(folder, "Song", midi, references, stems_dir, {"sampled": local} if sounds else None)
     return folder, page, json.loads((folder / "balance.json").read_text())
 
 
@@ -82,7 +96,7 @@ def _sources(page: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
 @needs_ffmpeg
 def test_an_original_voice_replaces_every_midi_voice(tmp_path: Path) -> None:
     folder, page, balance = _build(tmp_path)
-    assert balance["band_tracks"] == ["Bass", "Drums", "Telephone"]
+    assert balance["band_tracks"] == ["Drums", "Bass", "Telephone"]
     assert balance["parts_minus_band_dbfs"] < -90
     assert balance["parts"]["vocals"]["midi"]["tracks"] == ["Lead vocal", "Vocal harmony"]
     first = page["presets"][0]
@@ -143,6 +157,119 @@ def test_a_saved_stem_can_have_any_name(tmp_path: Path) -> None:
     assert len(files) == 4 and all((tmp_path / "mixer" / "tracks" / f"{name}.js").exists() for name in files)
 
 
+@needs_ffmpeg
+def test_both_guitar_sounds_stay_selectable_with_the_same_notes(tmp_path: Path) -> None:
+    """A score picks the sound in the performance. It does not decide what a listener can choose."""
+    chords = [(key, 0.2 + i, 0.3 + i + 0.5 * (i % 2)) for i in range(5) for key in (52, 59, 64)]
+    guitar = line("Guitar", chords, 25)
+    guitar.control_changes = [pretty_midi.ControlChange(10, 40, 0), pretty_midi.ControlChange(7, 90, 0)]
+    rock = rock_guitars(guitar, 0.25)
+    sounds = {part.name: part.program for part in rock}
+    edit = {"edit": "Rock sounds", "accepted": True, "track": "Guitar", "sounds": sounds}
+    older, edit = edit, {**edit, "replaces": "Acoustic Guitar (steel)"}
+    for tracks, edits, expected in ((rock, [edit], "default"), ([guitar], [], "rock")):
+        midi = song(*tracks, line("Bass", [(40, 0.5, 4.5)], 33), line("Lead vocal", melody(8), 53))
+        names = tuple(track.name for track in tracks)
+        found = other_guitar(midi, names, edits)
+        assert found is not None and found[0] == expected
+        owners = {"guitar": names, "bass": ("Bass",), "vocals": ("Lead vocal",)}
+        references = [
+            StemReference(stem, fit(play(midi, tracks, RATE), SECONDS, RATE), RATE, owned, owned)
+            for stem, owned in owners.items()
+        ]
+        page = save_mixer(tmp_path / expected, "Song", midi, references, None, dict([found]))
+        assert list(_sources(page)["guitar"]) == ["original", "midi", expected]
+        mixes = {mix["key"]: mix["parts"] for mix in page["presets"]}
+        assert mixes[f"original-{expected}"] == {"vocals": "original", "guitar": expected, "bass": "midi"}
+        balance = json.loads((tmp_path / expected / "balance.json").read_text())["parts"]["guitar"]
+        assert balance[expected]["lufs"] == pytest.approx(balance["midi"]["lufs"], abs=0.2)
+    # An older package does not say what its guitar played before, so it has no second sound to offer.
+    assert other_guitar(song(*rock), list(sounds)) is None and other_guitar(song(*rock), list(sounds), [older]) is None
+    plain = plain_guitar(rock, 25)
+    assert [(note.pitch, note.start, note.end) for note in plain.notes] == chords
+    assert {(control.number, control.value) for control in plain.control_changes} == {(10, 40), (7, 90)}
+
+
+def test_a_mix_says_which_parts_it_leaves_out() -> None:
+    parts = {"vocals": {"original", "midi"}, "piano": {"original"}, "bass": {"midi", "original"}}
+    mixes = {mix["key"]: mix for mix in choose_mixes(parts)}
+    assert mixes["original"]["missing"] == ["piano"] and mixes["source"]["missing"] == []
+    # Leaving out the voice is what this mix is for. Leaving out the piano is not.
+    assert mixes["instrumental"]["missing"] == ["piano"]
+    for chosen, message in (
+        (dict.fromkeys(parts, "midi"), "needs the midi version of piano"),
+        ({"vocals": "midi"}, "must choose"),
+        (dict.fromkeys(parts), "must choose"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            check_mixes([{"key": "a", "name": "A", "parts": chosen}], parts)
+    with pytest.raises(ValueError, match="repeats"):
+        check_mixes([mixes["source"], {**mixes["source"], "key": "again"}], parts)
+
+
+def test_a_vocal_stem_without_singing_gets_instrumental_mixes() -> None:
+    parts = {part: {"original", "midi"} for part in ("vocals", "drums", "bass", "other")}
+    mixes = {mix["key"]: mix["name"] for mix in choose_mixes(parts, sung=False)}
+    assert mixes["original"] == "Original vocal effects + MIDI band"
+    assert mixes["keys"] == "Original other instruments + MIDI band" and mixes["drums"] == "MIDI drums + original band"
+    assert "instrumental" not in mixes
+
+
+def test_every_track_has_exactly_one_part() -> None:
+    check_owners({"vocals": ["Vocals", "Gliding lead"], "bass": ["Bass"]}, ["Bass", "Vocals", "Gliding lead"])
+    with pytest.raises(ValueError, match="Gliding lead belongs to both vocals and other"):
+        check_owners({"vocals": ["Gliding lead"], "other": ["Gliding lead"]}, ["Gliding lead"])
+    with pytest.raises(ValueError, match="No part holds these tracks: Gliding lead"):
+        check_owners({"vocals": ["Vocals"]}, ["Vocals", "Gliding lead"])
+    with pytest.raises(ValueError, match="No track has these names: Choir"):
+        check_owners({"vocals": ["Choir"]}, ["Vocals"], whole=False)
+
+
+@needs_ffmpeg
+def test_one_fader_can_hold_several_stems_and_tracks(tmp_path: Path) -> None:
+    midi = song(*_tracks())
+    by_name = {track.name: fit(play(midi, [track], RATE), SECONDS, RATE) for track in midi.instruments}
+    references = [
+        StemReference(stem, by_name[name], RATE, (), ())
+        for stem, name in (("vocals", "Lead vocal"), ("other", "Telephone"), ("bass", "Bass"), ("drums", "Drums"))
+    ]
+    effects = {"key": "effects", "label": "Effects", "original": ["vocals", "other"]}
+    effects["midi"] = ["Lead vocal", "Telephone"]
+    rhythm = {"key": "rhythm", "label": "Rhythm", "original": ["bass", "drums"]}
+    rhythm["midi"] = ["Bass", "Drums", "Vocal harmony"]
+    options: Dict[str, Any] = {"parts": [effects, rhythm], "cues": [[0.5, 2.5, "Start"]]}
+    options["library"] = "../All songs.html"
+    page = save_mixer(tmp_path / "mixer", "Song", midi, references, **options)
+    assert [row["label"] for row in page["rows"]] == ["Effects", "Rhythm"] and page["cues"] == options["cues"]
+    change = json.loads((tmp_path / "mixer" / "balance.json").read_text())["recording_to_midi_db"]
+    found = _unpack(tmp_path / "mixer", page["rows"][0]["sources"]["original"])[:, 0]
+    both = (by_name["Lead vocal"] + by_name["Telephone"]) * 10 ** (change / 20)
+    assert np.std(found - both) < 0.03 * np.std(both)
+    for link in ("https://example.com/a.html", "//example.com/a.html", "javascript:a.html"):
+        with pytest.raises(ValueError, match="relative path"):
+            save_mixer(tmp_path / "link", "Song", midi, references, **{**options, "library": link})
+    rhythm["original"] = ["bass"]
+    with pytest.raises(ValueError, match="No part holds these tracks: drums"):
+        save_mixer(tmp_path / "lost", "Song", midi, references, **options)
+
+
+@needs_ffmpeg
+def test_a_check_finds_lost_files_and_doubled_tracks(tmp_path: Path) -> None:
+    folder, page, balance = _build(tmp_path)
+    assert check_mixer(folder) == []
+    balance["parts"]["bass"]["midi"]["tracks"].append("Vocal harmony")
+    (folder / "balance.json").write_text(json.dumps(balance))
+    page["cues"].append([2.0, 90.0, "Encore"])
+    page["presets"][0]["parts"]["bass"] = "sampled"
+    (folder / "mixer.json").write_text(json.dumps(page))
+    (folder / "original-vocals.mp3").unlink()
+    (folder / "tracks" / "bass-midi.js").write_bytes(b"cut")
+    problems = check_mixer(folder)
+    assert len(problems) == 5
+    for text in ("bass-midi.js", "original-vocals.mp3", "Vocal harmony plays in both", "sampled version", "Encore"):
+        assert any(text in problem for problem in problems), text
+
+
 def test_mixes_use_only_sources_that_exist() -> None:
     every = {part: {"original", "midi"} for part in ("vocals", "drums", "bass", "other")}
     mixes = {mix["key"]: mix["parts"] for mix in choose_mixes(every)}
@@ -186,13 +313,14 @@ def test_a_title_cannot_end_the_script(tmp_path: Path) -> None:
 
 
 @needs_ffmpeg
-def test_a_browser_plays_every_source_on_one_clock(tmp_path: Path) -> None:
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_browser_plays_every_source_on_one_clock(tmp_path: Path, engine: str) -> None:
     """Open the page from disk, try every mix and compare an exported WAV with the sources."""
     playwright = pytest.importorskip("playwright.sync_api")
     folder, page_data, _ = _build(tmp_path, sounds=True)
     with playwright.sync_playwright() as runtime:
         try:
-            browser = runtime.chromium.launch()
+            browser = getattr(runtime, engine).launch()
         except playwright.Error as error:
             pytest.skip(f"No browser: {error}")
         page = browser.new_page(accept_downloads=True)
@@ -202,6 +330,8 @@ def test_a_browser_plays_every_source_on_one_clock(tmp_path: Path) -> None:
         for width in (320, 820, 1100):
             page.set_viewport_size({"width": width, "height": 800})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+        choices = "[...document.querySelectorAll('[data-part=vocals] .choices button')].map(b => b.textContent)"
+        assert page.evaluate(choices) == ["Original", "MIDI", "Source voice"]
 
         def ready() -> None:
             page.wait_for_function("playbackError || (playing && !loading && scheduled.size === rows.length)")
@@ -217,6 +347,8 @@ def test_a_browser_plays_every_source_on_one_clock(tmp_path: Path) -> None:
             ready()
             silent = [part for part, source in mix["parts"].items() if source is None]
             assert page.evaluate("rows.filter(r => level(r.key) === 0).map(r => r.key)") == silent
+            assert page.is_visible("#missing") == bool(mix["missing"])
+            assert ("Added effects" in str(page.text_content("#missing"))) == ("unassigned" in mix["missing"])
         page.click("#play")
         page.select_option("#preset", value="original")
         with page.expect_download() as download:

@@ -16,7 +16,7 @@ from basic_pitch.performance_comparison import render_comparison, transcode_sour
 from basic_pitch.performance_corrections import correct_performance
 from basic_pitch.performance_evaluation import _decode, _select, evaluate_audio
 from basic_pitch.performance_file import write_midi
-from basic_pitch.performance_mixer import SourceSounds, save_mixer
+from basic_pitch.performance_mixer import Edition, midi_edition, other_guitar, save_mixer
 from basic_pitch.performance_page import write_review_page
 from basic_pitch.performance_probes import report_probes
 from basic_pitch.performance_render import play_tracks, render_performances
@@ -183,7 +183,7 @@ def _save_source_sounds(
     references: Sequence[StemReference],
     evidence: Mapping[str, StemEvidence],
     check: MixCheck,
-) -> Tuple[List[Dict[str, str]], Optional[SourceSounds]]:
+) -> Tuple[List[Dict[str, str]], Optional[Edition]]:
     """Add a local instrument made from this recording. Nothing here goes into the ZIP."""
     folder = stage / "sounds"
     folder.mkdir(exist_ok=True)
@@ -204,8 +204,11 @@ def _save_source_sounds(
         if (folder / f"{stem}-enhanced.mp3").exists() and "sound" in report.get(stem, {}):
             sound = report[stem]["sound"]
             options.append({"stem": stem, "sound": sound, "file": f"sounds/{stem}-enhanced.mp3", "note": note})
-    labels = {"vocals": "Source voice", "drums": "Source hits"}
-    return options, SourceSounds(midi, font, {s: labels[s] for s in labels if "sound" in report.get(s, {})})
+    names = {"vocals": "Source voice", "drums": "Source hits"}
+    labels = {stem: label for stem, label in names.items() if "sound" in report.get(stem, {})}
+    played = {track.name for track in midi.instruments if track.notes}
+    tracks = {item.stem: [n for n in item.after if n in played] for item in references if item.stem in labels}
+    return options, midi_edition(midi, tracks, labels, font, like="original")
 
 
 def save_package(
@@ -351,14 +354,18 @@ def save_package(
             encode_audition(item.samples, item.rate, evidence[item.stem].level_db, path)
         auditions = save_auditions(after, tried, evidence, stage / "sounds")
         mixes: List[Dict[str, Any]] = []
-        local_sounds = None
+        # A listener can pick another sound for the same notes, whichever one measured better.
+        guitar = next((item.after for item in references if item.stem == "guitar"), ())
+        second = other_guitar(after, guitar, choices.get("edits", ()))
+        others = dict([second]) if second else {}
         if check is not None and source_sounds:
             print("Building local sounds from this recording...")
             options, local_sounds = _save_source_sounds(stage, after, references, evidence, check)
             auditions += options
+            others = {"sampled": local_sounds, **others} if local_sounds else others
         if references:
             print("Building a mixer with the original stems...")
-            mixer = save_mixer(stage / "mixer", source.stem, after, references, stems_dir, local_sounds)
+            mixer = save_mixer(stage / "mixer", source.stem, after, references, stems_dir, others)
             mixes = mixer["presets"]
         write_review_page(
             stage / "index.html",

@@ -181,3 +181,14 @@ def rock_guitars(track: pretty_midi.Instrument, hold: float) -> List[pretty_midi
     if parts:
         parts[0].name = track.name
     return parts
+
+
+def plain_guitar(parts: Sequence[pretty_midi.Instrument], program: int) -> pretty_midi.Instrument:
+    """Join the parts that rock_guitars split, and give them one sound again."""
+    track = copy(parts[0])
+    track.program = program
+    track.notes = sorted((note for part in parts for note in part.notes), key=lambda n: (n.start, n.pitch))
+    if parts[0].program != 28:
+        # Only the muted part keeps the position that the track had before.
+        track.control_changes = [c for c in track.control_changes if c.number != 10]
+    return track

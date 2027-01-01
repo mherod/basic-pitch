@@ -582,7 +582,8 @@ def _play_rock(trials: Trials, references: Sequence[StemReference]) -> List[Stem
             option = [shift_notes(part, ms / 1000 if 3 < abs(ms) < 30 else 0.0) for part, ms in zip(option, late)]
             gain = level - loudness(play_stem(trials.midi, option, count), RATE)
             sounds = {part.name: pretty_midi.program_to_instrument_name(part.program) for part in option}
-            details = {"sounds": sounds, "sound_delay_ms": [round(ms, 1) for ms in late]}
+            before = pretty_midi.program_to_instrument_name(track.program)
+            details = {"sounds": sounds, "replaces": before, "sound_delay_ms": [round(ms, 1) for ms in late]}
             return trials.alone("Rock sounds", solo, [_louder(part, gain) for part in option], details, now)
 
         with ThreadPoolExecutor(3) as pool:
