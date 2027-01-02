@@ -134,6 +134,14 @@ that are out of phase get tones of their own, because they would cancel in the m
 plays the files without samples. A part that is refused gets another chance after the others, since a
 wrong neighbour can hide the gain. These files are never named or offered as General MIDI.
 
+These are results for two dance instrumentals. The first number is the error in seven bands, where 0 is an
+exact match, and the second is how well the attacks agree, where 1 is an exact match.
+
+| Full mix | Saved performance | Stock sounds | Synth |
+| --- | --- | --- | --- |
+| First instrumental | 0.584, 0.80 | 0.377, 0.92 | 0.078, 0.99 |
+| Second instrumental | 0.510, 0.70 | 0.286, 0.94 | 0.082, 0.98 |
+
 ## Tried and left out
 
 - **Removing overtones from guitar and piano.** Taking out quiet notes that match the overtones of
@@ -155,8 +163,13 @@ wrong neighbour can hide the gain. These files are never named or offered as Gen
   only followed when the bass stem holds it as a slide.
 - **An effect in two stems.** A siren that crosses from the vocal stem to the other instruments plays
   as one track and is compared with the second stem. The first stem then scores lower than it sounds.
-- **Stereo.** Stems are compared in mono, so the left and right strokes of a doubled guitar are not
-  told apart. The mixer uses stereo stems when they are available.
+- **Stereo.** The usual edits compare stems in mono, so the left and right strokes of a doubled guitar
+  are not told apart. The mixer and `--bank-free` use stereo stems when they are available. Low drum tones
+  that are a quarter of a cycle apart on the two sides can still cancel when the stock version is fitted.
+- **Ringing treble with stock sounds.** Only the low drums get tones of their own. A long bright ring plays
+  as the nearest percussion key. Guitars, voices and other parts keep the sounds of the saved performance.
+- **A last balance over all parts.** Each new part takes the loudness of its stem. The levels are not
+  adjusted again once every part is in place, and short sections are not checked one by one.
 - **Hats that a snare covers.** A louder snare hides the evidence, so their timing is not corrected.
 - **Notes that two bowed tracks share.** Both can keep the same note where a line crosses stems.
 - **Unclear stems.** A stem that is mostly leakage is never used as evidence, so its part stays as it
