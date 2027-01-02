@@ -15,6 +15,7 @@ the recording's stems, so it stays beside the package and out of the ZIP.
 
 import base64
 from copy import copy
+from itertools import count
 import json
 from pathlib import Path
 import re
@@ -155,6 +156,17 @@ def _encode(wave: np.ndarray, output: str) -> bytes:
     command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "f32le", "-ar", str(RATE), "-ac", "2", "-i", "-"]
     command += ["-codec:a", "libmp3lame", "-q:a", "2", "-f", "mp3", output]
     return subprocess.run(command, input=wave.astype("<f4").tobytes(), stdout=subprocess.PIPE, check=True).stdout
+
+
+def name_files(parts: Sequence[str]) -> Dict[str, str]:
+    """Give each part a plain file name of its own.
+
+    A saved stem can have any name, such as "lead guitar" or one in another script. Those get a number
+    that no other part uses.
+    """
+    plain = {part for part in parts if re.fullmatch(r"[a-z0-9_]+", part)}
+    free = (name for name in (f"part_{number}" for number in count(1)) if name not in plain)
+    return {part: part if part in plain else next(free) for part in parts}
 
 
 def pack_track(folder: Path, key: str, wave: np.ndarray) -> Dict[str, Any]:
@@ -324,8 +336,7 @@ def build_mixer(
 
     backing = play(main, band)
     level = measure_loudness(backing)
-    # A saved stem can have any name, such as "lead guitar" or one in another script.
-    safe = {part: part if re.fullmatch(r"[a-z0-9_]+", part) else f"part_{i + 1}" for i, part in enumerate(labels)}
+    safe = name_files(list(labels))
     sources: Dict[str, Dict[str, Any]] = {part: {} for part in labels}
     balance: Dict[str, Dict[str, Any]] = {part: {} for part in labels}
     finished: Dict[str, Any] = {}

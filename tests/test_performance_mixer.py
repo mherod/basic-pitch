@@ -146,6 +146,12 @@ def test_stereo_stems_and_local_sounds_become_choices(tmp_path: Path) -> None:
     assert page["presets"][1]["name"] == "Source voice + MIDI band"
 
 
+def test_an_automatic_filename_never_overwrites_a_named_stem() -> None:
+    names = mixer.name_files(["Lead guitar", "part_1", "Гитара", "part_3", "bass"])
+    assert names["part_1"] == "part_1" and names["part_3"] == "part_3" and names["bass"] == "bass"
+    assert len(set(names.values())) == len(names) == 5
+
+
 @needs_ffmpeg
 def test_a_saved_stem_can_have_any_name(tmp_path: Path) -> None:
     midi = song(line("Lead guitar", melody(8), 30), line("Гитара", melody(8), 25))
