@@ -215,6 +215,31 @@ def main() -> None:
         "that bring playback closer to the recording.",
     )
     parser.add_argument(
+        "--no-sound-matching",
+        action="store_true",
+        help="Keep the arranged voice and drum kit. By default, --performance-package plays them with the General MIDI "
+        "sounds closest to their stems.",
+    )
+    parser.add_argument(
+        "--source-sounds",
+        action="store_true",
+        help="Sample instruments, recorded vocal slices, drum hits and a stereo Live kit from their stems. "
+        "The local MIDI and sound bank stay out of the ZIP. Requires --performance-package.",
+    )
+    parser.add_argument(
+        "--bank-free",
+        action="store_true",
+        help="Also fit the drums and bass to stock General MIDI sounds, and write every part for a small synth that "
+        "needs no samples. Both stay in a local folder. Requires --performance-package.",
+    )
+    parser.add_argument(
+        "--render-style",
+        choices=("default", "rock"),
+        default="default",
+        help="Rock also tries muted and driven guitars and a picked bass on the same notes, and keeps each only if it "
+        "is closer to the recording alone and in the mix. Requires --performance-package.",
+    )
+    parser.add_argument(
         "--render-mp3",
         action="store_true",
         help="Render the performance MIDI with FluidSynth and FFmpeg. Requires --performance.",
@@ -241,7 +266,7 @@ def main() -> None:
         "--stems-dir",
         type=str,
         default=None,
-        help="Reuse pre-separated <stem>.wav files from this directory instead of running Demucs.",
+        help="Reuse pre-separated <stem>.wav or <stem>.flac files from this directory instead of running Demucs.",
     )
     parser.add_argument(
         "--save-stems",
@@ -306,8 +331,11 @@ def main() -> None:
         args.performance = True
         if args.model_serialization is None and args.model_path is None and ONNX_PRESENT:
             args.model_serialization = "onnx"
-    if args.no_corrections and not args.performance_package:
-        parser.error("--no-corrections requires --performance-package")
+    for option in ("no_corrections", "no_sound_matching", "source_sounds", "bank_free"):
+        if getattr(args, option) and not args.performance_package:
+            parser.error(f"--{option.replace('_', '-')} requires --performance-package")
+    if args.render_style != "default" and (args.no_corrections or not args.performance_package):
+        parser.error("--render-style requires --performance-package with corrections")
     if args.render_mp3 and not args.performance:
         parser.error("--render-mp3 requires --performance")
     if args.performance and not args.stems_dir:
@@ -404,6 +432,10 @@ def main() -> None:
                 render_mp3=args.render_mp3,
                 performance_package=args.performance_package,
                 corrections=not args.no_corrections,
+                match_sounds=not args.no_sound_matching,
+                source_sounds=args.source_sounds,
+                render_style=args.render_style,
+                bank_free=args.bank_free,
             )
         else:
             predict_and_save(

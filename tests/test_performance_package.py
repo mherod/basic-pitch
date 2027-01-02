@@ -14,11 +14,14 @@ import pretty_midi
 import pytest
 import soundfile as sf
 
+from basic_pitch import performance_evaluation as ev
 from basic_pitch.inference import Model
 from basic_pitch.performance_package import _publish, check_destinations, save_package
 from basic_pitch.performance_render import render_performance
+from basic_pitch.performance_stems import StemEvidence, StemReference
 from basic_pitch.predict import main
 from basic_pitch.stems import StemTranscriptionResult, merge_stem_instruments, predict_multitrack, riff_report
+from performance_synth import beat, line, melody, play, song
 
 
 def _part(name: str, key: int) -> pretty_midi.Instrument:
@@ -87,7 +90,6 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
         "before": {"timing": 0.3},
         "after": {"timing": 0.7},
         "issues": [{"start": 0.0, "duration": 0.5, "part": "Full mix", "reason": "Check the attacks"}],
-        "parts": {},
     }
     monkeypatch.setattr("basic_pitch.performance_package.evaluate_audio", pipeline.evaluate)
     monkeypatch.setattr("basic_pitch.performance_package.render_performances", pipeline.render)
@@ -105,6 +107,7 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
     report = json.loads((target / "review.json").read_text())
     assert report["evaluation"] == pipeline.evaluate.return_value
     assert report["corrections"] == {"enabled": True, "attempts": []}
+    assert report["choices"] == {} and not (target / "sounds").exists()  # Silent stems decide nothing.
     assert 'src="source.mp3"' in (target / "index.html").read_text()
     assert report["notes"] == 3 and report["bpm"] == 120
     assert report["tracks"]["Vocals"]["changed"] and not report["tracks"]["Bass"]["changed"]
@@ -145,6 +148,31 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
     assert not list(tmp_path.glob(".basic-pitch-*"))
 
 
+def test_repeated_keys_match_in_the_score_and_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "keys.mp3"
+    source.write_bytes(b"local recording")
+    part = line("Piano", [(60, 0.5, 1.2), (60, 1.0, 1.3), (60, 1.0, 1.6)], 0)
+    score = song(part)
+    parts = {"piano": StemTranscriptionResult("piano", part, [])}
+    tools = "basic_pitch.performance_package."
+    render = Mock(side_effect=lambda versions, rate: [mp3.write_bytes(b"render") for _, _, mp3 in versions])
+    monkeypatch.setattr(tools + "render_performances", render)
+    monkeypatch.setattr(tools + "render_comparison", lambda a, b, out, *cues: out.write_bytes(b"pairs"))
+    monkeypatch.setattr(tools + "evaluate_audio", lambda *args: {"before": {}, "after": {}, "issues": []})
+    save_package(source, tmp_path, score, score, parts, riff_report(parts, score), 44100, False, False)
+    folder = tmp_path / "keys_basic_pitch"
+    with (folder / "performance.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == json.loads((folder / "review.json").read_text())["notes"] == 2
+    assert [float(row["end_time_s"]) for row in rows] == [1.0, 1.6]
+    for filename in ("before.mid", "performance.mid", "parts/piano.mid"):
+        (saved,) = pretty_midi.PrettyMIDI(str(folder / filename)).instruments
+        assert [note.end for note in saved.notes] == pytest.approx([1.0, 1.6], abs=0.002)
+    for version, _, _ in render.call_args.args[0]:
+        assert [note.end for note in version.instruments[0].notes] == [1.0, 1.6]
+    assert [note.end for note in part.notes] == [1.2, 1.3, 1.6]
+
+
 def _verse(delay: float = 0.0) -> pretty_midi.Instrument:
     """Sing one phrase three times, so the riff report has a repeat to locate."""
     part = pretty_midi.Instrument(53, name="Vocals")
@@ -166,7 +194,9 @@ def test_every_export_follows_the_kept_corrections(
     first.instruments.append(_verse())
     pipeline.infer.return_value = ({}, first, [])
     pipeline.arrange.return_value["vocals"] = late
-    evidence = {"Vocals": (Mock(), Mock(), Mock())}
+    pipeline.separate.return_value[0]["vocals"] = np.full(22050, 0.1)
+    silent = ev._features(np.zeros(13 * ev._RATE))
+    evidence = {"vocals": StemEvidence(silent, silent, silent, ("Vocals",))}
 
     def render(versions: Any, rate: int) -> None:
         for _, _, mp3 in versions:
@@ -174,12 +204,12 @@ def test_every_export_follows_the_kept_corrections(
 
     def evaluate(source: Path, before: Path, after: Path) -> Dict[str, Any]:
         timing = 0.9 if after.read_bytes() == b"corrected" else 0.3
-        return {"before": {"timing": 0.9}, "after": {"timing": timing}, "issues": [], "parts": {}}
+        return {"before": {"timing": 0.9}, "after": {"timing": timing}, "issues": []}
 
     def correct(
-        source: Path, before: Any, after: Any, found: Any, stage: Path, rate: int, wav: bool, **options: bool
+        source: Path, before: Any, after: Any, found: Any, stage: Path, rate: int, wav: bool, **options: Any
     ) -> Tuple[pretty_midi.PrettyMIDI, List[Dict[str, Any]]]:
-        assert found is evidence and options == {"allow_pitch": allow_pitch}
+        assert found is evidence and options == {"allow_pitch": allow_pitch, "takes": []}
         if not accepted:
             return after, [attempt]
         (stage / "performance.mp3").write_bytes(b"corrected")
@@ -188,20 +218,26 @@ def test_every_export_follows_the_kept_corrections(
         return final, [attempt]
 
     tools = "basic_pitch.performance_package."
-    parts, corrections = Mock(return_value=evidence), Mock(side_effect=correct)
+    stem = dict(role="melody", status="compared", tracks=["Vocals"], notes=[], leakage_seconds=0.0, issues=[])
+    stem.update(before={}, after={}, auditions={})
+    parts, corrections = Mock(return_value=({"vocals": stem}, evidence)), Mock(side_effect=correct)
     monkeypatch.setattr(tools + "render_performances", render)
     monkeypatch.setattr(tools + "render_comparison", lambda a, b, out, *cues: out.write_bytes(b"pairs"))
     monkeypatch.setattr(tools + "evaluate_audio", evaluate)
-    monkeypatch.setattr(tools + "evaluate_parts", parts)
+    monkeypatch.setattr(tools + "compare_stems", parts)
     monkeypatch.setattr(tools + "correct_performance", corrections)
+    monkeypatch.setattr(tools + "MixCheck", Mock())
+    monkeypatch.setattr(tools + "encode_audition", lambda wave, rate, level, out: out.write_bytes(b"stem"))
+    monkeypatch.setattr(tools + "save_mixer", Mock(return_value={"presets": []}))
+    monkeypatch.setattr(tools + "try_edits", lambda midi, references, check, style: (midi, references, []))
     monkeypatch.setattr("basic_pitch.performance_render.check_renderer", Mock())
     monkeypatch.setattr("basic_pitch.predict.Model", Mock(return_value=Mock(spec=Model)))
     monkeypatch.setattr("basic_pitch.stems.librosa.load", Mock(return_value=(np.zeros(22050), 22050)))
     monkeypatch.setattr("basic_pitch.stems.estimate_tonality", Mock(return_value=None))
     source = tmp_path / "song.mp3"
     source.write_bytes(b"local recording")
-    command = ["basic-pitch", "--performance-package", "--midi-tempo", "120", *flags, str(tmp_path), str(source)]
-    monkeypatch.setattr("sys.argv", command)
+    command = ["basic-pitch", "--performance-package", "--no-sound-matching", "--midi-tempo", "120", *flags]
+    monkeypatch.setattr("sys.argv", [*command, str(tmp_path), str(source)])
     main()
 
     enabled = accepted is not None
@@ -210,7 +246,9 @@ def test_every_export_follows_the_kept_corrections(
     target = tmp_path / "song_basic_pitch"
     assert corrections.call_count == enabled
     assert parts.call_count == (2 if accepted else 1)
-    assert next(p for p in parts.call_args.args[3].instruments if p.name == "Vocals") is played
+    (reference,), _, final, _ = parts.call_args.args
+    assert next(p for p in final.instruments if p.name == "Vocals") is played
+    assert (reference.stem, reference.before, reference.after) == ("vocals", ("Vocals",), ("Vocals",))
     report = json.loads((target / "review.json").read_text())
     assert report["corrections"] == {"enabled": enabled, "attempts": [attempt] if enabled else []}
     assert report["evaluation"]["after"]["timing"] == (0.9 if accepted else 0.3)
@@ -226,8 +264,11 @@ def test_every_export_follows_the_kept_corrections(
     assert [float(row[0]) for row in rows] == pytest.approx(starts, abs=0.001)
     riffs = json.loads((target / "riffs.json").read_text())["riffs"]
     assert riffs and all(min(abs(start - s) for s in starts) < 0.001 for riff in riffs for start in riff["starts"])
+    assert all(riff["stem"] == "vocals" and len(riff["takes"]) == len(riff["starts"]) for riff in riffs)
+    assert (target / "stems" / "vocals-source.mp3").read_bytes() == b"stem"
     with ZipFile(target / "package.zip") as archive:
         assert archive.read("performance.mp3") == (b"corrected" if accepted else b"arranged")
+        assert "stems/vocals-source.mp3" not in archive.namelist()
 
 
 @pytest.mark.skipif(not shutil.which("fluidsynth") or not shutil.which("ffmpeg"), reason="Needs the GM renderer")
@@ -259,8 +300,9 @@ def test_real_renders_correct_a_known_error(
         22050,
         True,
         False,
-        references={"Vocals": (stem.mean(axis=1), rate)},
+        references=[StemReference("vocals", stem.mean(axis=1), rate, ("Vocals",), ("Vocals",))],
         allow_pitch=allow_pitch,
+        match_sounds=False,
     )
     target = tmp_path / "song_basic_pitch"
     review = json.loads((target / "review.json").read_text())
@@ -272,22 +314,169 @@ def test_real_renders_correct_a_known_error(
         assert vocals.notes[0].start == pytest.approx(0.2, abs=0.011)
     # Correcting the only difference makes both exported renders identical, including the measurements.
     same = (target / "performance.mp3").read_bytes() == (target / "before.mp3").read_bytes()
-    measured = review["evaluation"]["parts"]["Vocals"]
+    measured = review["evaluation"]["stems"]["vocals"]
     assert same == (measured["before"] == measured["after"]) == bool(kept)
     assert (target / "performance.wav").exists() and "Correction pass" in (target / "index.html").read_text()
 
 
-def test_correction_switch_needs_a_package(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    monkeypatch.setattr("sys.argv", ["basic-pitch", "--performance", "--no-corrections", "out", "song.mp3"])
+@pytest.mark.skipif(not shutil.which("fluidsynth") or not shutil.which("ffmpeg"), reason="Needs the GM renderer")
+def test_recorded_audio_and_its_sounds_stay_out_of_the_archive(tmp_path: Path) -> None:
+    rate = 44100
+    vocals, drums = line("Vocals", melody()), beat(4)
+    recorded = {"vocals": play(song(line("", melody(), 81)), [line("", melody(), 81)], rate)}
+    recorded["drums"] = play(song(beat(4, 16)), [beat(4, 16)], rate)
+    size = min(map(len, recorded.values()))
+    sf.write(str(tmp_path / "song.wav"), sum(wave[:size] for wave in recorded.values()), rate)
+    results = {name: StemTranscriptionResult(name, part, []) for name, part in (("vocals", vocals), ("drums", drums))}
+    midi = merge_stem_instruments(list(results.values()), 120, resolution=960)
+    save_package(
+        tmp_path / "song.wav",
+        tmp_path,
+        midi,
+        midi,
+        results,
+        riff_report(results, midi),
+        22050,
+        False,
+        False,
+        references=[
+            StemReference(name, wave[:size], rate, (name.capitalize(),), (name.capitalize(),), sung=name == "vocals")
+            for name, wave in recorded.items()
+        ],
+        corrections=False,
+        source_sounds=True,
+        bank_free=True,
+    )
+    target = tmp_path / "song_basic_pitch"
+    local = {file.relative_to(target).as_posix() for file in target.rglob("*") if file.is_file()}
+    private = {"source.mp3", "stems/vocals-source.mp3", "stems/drums-source.mp3"}
+    private |= {f"sounds/{name}" for name in ("source-sounds.sf2", "source-sounds.mid", "report.json")}
+    private |= {f"sounds/{name}-enhanced.mp3" for name in ("mix", "vocals", "drums")}
+    private |= {f"mixer/{name}" for name in ("index.html", "original-vocals.mp3", "tracks/vocals-original.js")}
+    private |= {f"mixer/Live kit/{name}" for name in ("Drums.mid", "Drums.sf2", "kit.json")}
+    private.add("mixer/tracks/drums-livekit.js")
+    private |= {
+        f"bank-free/{name}" for name in ("report.json", "synth/drums.mid", "synth/synth_player.py", "synth.mp3")
+    }
+    assert private <= local
+    with ZipFile(target / "package.zip") as archive:
+        names = set(archive.namelist())
+        shared = archive.read("index.html").decode()
+    assert {"stems/vocals-midi.mp3", "stems/drums-before.mp3", "review.json"} <= names
+    assert not names & private and not any(name.startswith(("sounds/", "mixer/", "bank-free/")) for name in names)
+    assert "-source.mp3" not in shared and "sounds/" not in shared and 'id="trial"' not in shared
+    assert "mixer/" not in shared
+    page = (target / "index.html").read_text()
+    assert "stems/vocals-source.mp3" in page and "sounds/mix-enhanced.mp3" in page
+    assert "bank-free/synth.mp3" in page and "mixer/index.html#" in page
+    mixer = json.loads((target / "mixer" / "mixer.json").read_text())
+    mixes = {mix["key"]: mix for mix in mixer["presets"]}
+    assert "synth" in mixes
+    assert mixes["sampled"]["name"] == "Vocal slices + MIDI band"
+    assert mixes["sounds"]["parts"]["vocals"] == "sampled"
+    metadata = json.loads((target / "mixer" / "Live kit" / "kit.json").read_text())
+    assert mixer["liveKit"] == metadata["events"] >= 3
+    drums_row = next(row for row in mixer["rows"] if row["key"] == "drums")
+    assert drums_row["sources"]["live-kit"]["label"] == "Live kit"
+    assert {"original", "midi", "sampled"} <= drums_row["sources"].keys()
+    assert metadata["source"] == drums_row["sources"]["original"]["id"]
+    assert "drums-livekit" in (target / "mixer" / "index.html").read_text()
+    assert "Live kit" not in shared
+    row = next(row for row in mixer["rows"] if row["key"] == "vocals")
+    assert row["sources"]["sampled"]["label"] == "Vocal slices"
+    assert (target / "mixer" / "tracks" / "vocals-sampled.js").is_file()
+    report = json.loads((target / "sounds" / "report.json").read_text())
+    sampler = pretty_midi.PrettyMIDI(str(target / "sounds" / "source-sounds.mid"))
+    singer = next(t for t in sampler.instruments if t.name == "Vocals")
+    assert len(singer.notes) == report["vocals"]["slices"]["samples"] == len(vocals.notes)
+    assert not singer.pitch_bends
+    assert 'href="mixer/index.html#original">Original vocals + MIDI band</a>' in page
+    probes = json.loads((target / "probes.json").read_text())
+    outcomes = {probe["probe"]: probe["outcome"] for probe in probes["probes"]}
+    assert outcomes["Drum kit"] == "kept" and outcomes["Struck notes"] == "not run" and "probes.json" in names
+    # Another sound was chosen by its stem. The portable MIDI still uses channel 10 and the same hits.
+    review = json.loads((target / "review.json").read_text())
+    assert set(review["choices"]["sounds"]) == {"vocals", "drums"}
+    final = pretty_midi.PrettyMIDI(str(target / "performance.mid"))
+    kit = next(track for track in final.instruments if track.is_drum)
+    assert kit.program == next(t["program"] for t in review["choices"]["sounds"]["drums"]["trials"] if t["chosen"])
+    assert sorted(n.start for n in kit.notes) == pytest.approx(sorted(n.start for n in drums.notes), abs=0.001)
+    solo = pretty_midi.PrettyMIDI(str(target / "parts" / "drums.mid")).instruments[0]
+    assert solo.is_drum and solo.program == kit.program
+
+
+@pytest.mark.skipif(not shutil.which("fluidsynth") or not shutil.which("ffmpeg"), reason="Needs the GM renderer")
+def test_source_sounds_without_a_voice_or_kit_reach_the_workshop(tmp_path: Path) -> None:
+    rate = 22050
+    piano = line("Piano", [(60, 0.2, 1.3), (64, 1.4, 2.5), (67, 2.7, 4)], 0)
+    bass = line("Bass", [(36, 0.3, 1.5), (43, 2.2, 4)], 33)
+    parts = {"piano": piano, "bass": bass}
+    recorded = {name: play(song(part), [part], rate) for name, part in parts.items()}
+    source = tmp_path / "song.wav"
+    sf.write(str(source), sum(recorded.values()), rate)
+    stems = tmp_path / "input-stems"
+    stems.mkdir()
+    # A stereo file for the piano and just the reference for the bass.
+    sf.write(str(stems / "piano.wav"), np.column_stack([recorded["piano"], 0.6 * recorded["piano"]]), rate)
+    results = {name: StemTranscriptionResult(name, part, []) for name, part in parts.items()}
+    midi = merge_stem_instruments(list(results.values()), 120, resolution=960)
+    save_package(
+        source,
+        tmp_path,
+        midi,
+        midi,
+        results,
+        riff_report(results, midi),
+        rate,
+        False,
+        False,
+        references=[
+            StemReference(name, recorded[name], rate, (part.name,), (part.name,)) for name, part in parts.items()
+        ],
+        corrections=False,
+        match_sounds=False,
+        source_sounds=True,
+        stems_dir=stems,
+    )
+    target = tmp_path / "song_basic_pitch"
+    mixer = json.loads((target / "mixer" / "mixer.json").read_text())
+    mixes = {mix["key"]: mix["parts"] for mix in mixer["presets"]}
+    assert mixes["sounds"] == {part: "sampled" for part in parts}
+    assert mixer["liveKit"] == 0
+    assert not (target / "mixer" / "Live kit").exists()
+    balance = json.loads((target / "mixer" / "balance.json").read_text())
+    sounds = json.loads((target / "sounds" / "report.json").read_text())
+    assert sounds["file"]["problems"] == []
+    assert (target / "sounds" / "source-sounds.sf2").is_file()
+    assert (target / "sounds" / "source-sounds.mid").is_file()
+    for name, part in parts.items():
+        assert balance["parts"][name]["sampled"]["tracks"] == [part.name]
+        assert (target / "mixer" / "tracks" / f"{name}-sampled.js").is_file()
+        assert (target / "sounds" / sounds["measured"][name]["file"]).is_file()
+        assert f"sounds/{name}-enhanced.mp3" in (target / "index.html").read_text()
+        info = sounds[name]["instruments"][0]
+        comparison = sounds[name]["comparison"]
+        assert comparison["chosen"] in ("natural", "focused") and "band_error" in comparison["focused"]
+        assert info["zones"] == (2 if name == "piano" else 1) * info["samples"]
+        assert info["rate"] == (44100 if name == "piano" else rate)
+    with ZipFile(target / "package.zip") as shared:
+        assert not any(name.startswith(("sounds/", "mixer/")) for name in shared.namelist())
+
+
+@pytest.mark.parametrize("option", ["--no-corrections", "--no-sound-matching", "--source-sounds", "--bank-free"])
+def test_package_options_need_a_package(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], option: str
+) -> None:
+    monkeypatch.setattr("sys.argv", ["basic-pitch", "--performance", option, "out", "song.mp3"])
     with pytest.raises(SystemExit):
         main()
-    assert "--no-corrections requires --performance-package" in capsys.readouterr().err
+    assert f"{option} requires --performance-package" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("extracted", ["resonance", "ringing"])
-def test_split_guitar_is_not_compared_with_its_whole_stem(pipeline: Mock, extracted: str) -> None:
+def test_split_guitar_is_compared_together_with_its_extracted_track(pipeline: Mock, extracted: str) -> None:
     pipeline.separate.return_value = ({"guitar": np.zeros(22050)}, 22050)
-    for changes, comparisons in (({}, 1), ({extracted: _part("Extracted", 67)}, 0)):
+    for changes, tracks in (({}, ("Raw",)), ({extracted: _part("Extracted", 67)}, ("Raw", "Extracted"))):
         pipeline.arrange.return_value = changes
         reference = Mock()
         predict_multitrack(
@@ -298,7 +487,9 @@ def test_split_guitar_is_not_compared_with_its_whole_stem(pipeline: Mock, extrac
             auto_tune_strength=0,
             on_reference=reference,
         )
-        assert reference.call_count == comparisons
+        reference.assert_called_once()
+        item = reference.call_args.args[0]
+        assert (item.stem, item.before, item.after) == ("guitar", tracks[:1], tracks)
 
 
 def test_refresh_removes_only_its_own_obsolete_files(tmp_path: Path) -> None:

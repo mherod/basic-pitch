@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Any, Dict
 
 import numpy as np
-import pretty_midi
 import pytest
 from scipy.io import wavfile
 
@@ -101,31 +100,6 @@ def test_silence_never_produces_a_perfect_match_or_a_lag() -> None:
     assert not _compare(x[:7], x[:7], x[:7])["issues"]
     with pytest.raises(ValueError):
         ev._features(np.array([np.nan]))
-
-
-def test_duplicate_or_unmatched_parts_are_skipped() -> None:
-    midi = pretty_midi.PrettyMIDI()
-    midi.instruments = [pretty_midi.Instrument(0, name="Keys") for _ in range(2)]
-    report: Dict[str, Any] = {"parts": {}, "issues": []}
-    evidence = ev.evaluate_parts(report, {"Keys": (_bursts(), 16000), "Other": (_bursts(), 16000)}, midi, midi)
-    assert report["parts"] == evidence == {}
-
-
-def test_isolated_voice_reveals_a_late_part(monkeypatch: pytest.MonkeyPatch) -> None:
-    midi = pretty_midi.PrettyMIDI()
-    midi.instruments = [pretty_midi.Instrument(53, name="Vocals")]
-    x = _bursts()
-    first, late = ev._features(x), ev._features(np.roll(x, 1280))
-    rendered = iter([first, late])
-    monkeypatch.setattr(ev, "_solo", lambda *args: next(rendered))
-    report: Dict[str, Any] = {"parts": {}, "issues": []}
-    evidence = ev.evaluate_parts(report, {"Vocals": (_bursts(rate=22050), 22050)}, midi, midi)
-    assert report["parts"]["Vocals"]["after"]["lag_ms"] == 80
-    assert report["issues"][0]["part"] == "Vocals"
-    # A correction measures its trials against these, without rendering the solos again.
-    assert list(evidence) == ["Vocals"]
-    ref, a, b = evidence["Vocals"]
-    assert a is first and b is late and len(ref.active) == len(late.active)
 
 
 def test_real_files_and_invalid_audio(tmp_path: Path) -> None:

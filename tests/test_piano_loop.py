@@ -49,6 +49,23 @@ def _fixture(
     return events, audio, output
 
 
+def test_a_distinct_intro_and_outro_are_left_alone() -> None:
+    events, audio, output = _fixture(intro_seconds=8, outro_seconds=8)
+    local = np.arange(round(0.9 * SR)) / SR
+    own = []
+    # The loop has other notes at these beats. Neither part may borrow them.
+    for start, pitch in ((1.04, 50), (3.04, 53), (5.54, 57), (49.04, 45), (51.54, 52), (54.04, 48)):
+        i = round(start * SR)
+        audio[i : i + len(local)] += (
+            0.4 * np.sin(2 * np.pi * 440 * 2 ** ((pitch - 69) / 12) * local) * np.exp(-3 * local)
+        )
+        own.append((start, start + 0.8, pitch, 0.7, None))
+    loop = review_piano_loop(sorted([*events, *own]), audio, output, 120, refine=True)
+    assert loop is not None
+    (check,) = loop.checks
+    assert check.applied and check.pitch == TARGET and check.start == pytest.approx(8 + MISSING, abs=0.015)
+
+
 @pytest.mark.parametrize("refine", [False, True])
 def test_recover_a_locally_supported_attack_only_in_refine_mode(refine: bool) -> None:
     events, audio, output = _fixture()

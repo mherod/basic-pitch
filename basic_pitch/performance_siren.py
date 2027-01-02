@@ -32,7 +32,9 @@ def _matches(audio: np.ndarray, snippet: np.ndarray) -> np.ndarray:
     """Require a repeated waveform, allowing changes in volume, polarity and backing."""
     energy = np.cumsum(np.r_[0.0, audio**2], dtype=float)
     length = len(snippet)
-    norm = np.sqrt((energy[length:] - energy[:-length]) * np.sum(snippet**2))
+    own = float(np.sum(snippet**2))
+    # In silence, rounding errors can resemble any waveform. Follow copies down to 40 dB below.
+    norm = np.sqrt(np.maximum(energy[length:] - energy[:-length], 1e-4 * own) * own)
     corr = signal.oaconvolve(audio, snippet[::-1], mode="valid") / np.maximum(norm, 1e-8)
     # Include the first and last possible alignments.
     hits, _ = signal.find_peaks(np.pad(abs(corr), 1), height=0.52, distance=length)

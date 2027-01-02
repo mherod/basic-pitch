@@ -177,6 +177,21 @@ def _loop_starts(audio: np.ndarray, samples: int) -> Tuple[float, ...]:
     return best_starts
 
 
+def _without_other_music(audio: np.ndarray, starts: Tuple[float, ...], samples: int) -> Tuple[float, ...]:
+    """Leave out an intro or ending that has its own music. It is not a faulty copy of the loop."""
+
+    def alike(i: int, j: int) -> bool:
+        a, b = (audio[round(starts[k] * SR) : round(starts[k] * SR) + samples] for k in (i, j))
+        return bool(np.dot(a, b) >= 0.35 * np.linalg.norm(a) * np.linalg.norm(b))
+
+    lo, hi = 0, len(starts)
+    while lo + 1 < hi and not alike(lo, lo + 1):
+        lo += 1
+    while hi - 2 > lo and not alike(hi - 1, hi - 2):
+        hi -= 1
+    return starts[lo:hi]
+
+
 def review_piano_loop(
     events: Sequence[NoteEvent],
     audio: np.ndarray,
@@ -196,7 +211,7 @@ def review_piano_loop(
         return None
     beats, samples, similarity = match
     duration = samples / SR
-    starts = _loop_starts(audio, samples)
+    starts = _without_other_music(audio, _loop_starts(audio, samples), samples)
     count = len(starts)
     if count < 8:
         return None

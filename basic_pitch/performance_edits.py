@@ -6,6 +6,18 @@ from typing import Optional
 
 import pretty_midi
 
+_EXPRESSION = 11
+_LEGATO = 68
+
+
+def _overlaps(part: pretty_midi.Instrument, left: pretty_midi.Note, right: pretty_midi.Note) -> bool:
+    """Tell a chord from a legato join, where CC68 is held and the notes touch for an instant."""
+    if left.end <= right.start:
+        return False
+    switches = [c for c in part.control_changes if c.number == _LEGATO and c.time <= right.start]
+    held = bool(switches) and max(switches, key=lambda c: c.time).value >= 64
+    return not held or left.end - right.start > 0.02
+
 
 def edit_phrase(
     part: pretty_midi.Instrument,
@@ -29,7 +41,7 @@ def edit_phrase(
     ordered = sorted(range(len(part.notes)), key=lambda i: part.notes[i].start)
     notes = [part.notes[i] for i in ordered]
     inside = [i for i, n in enumerate(notes) if start < n.end and n.start < stop]
-    if not inside or any(notes[i].end > notes[i + 1].start for i in inside[:-1]):
+    if not inside or any(_overlaps(part, notes[i], notes[i + 1]) for i in inside[:-1]):
         return None
 
     offset = shift_ms / 1000.0
@@ -64,17 +76,32 @@ def edit_phrase(
     if offset:
         # Bend and expression events share the channel. Keep patch setup in
         # place, and refuse to cross a stationary event in a rest.
+        crossed = []
         for event in result.pitch_bends + result.control_changes:
             if not first <= event.time <= last:
                 continue
-            if isinstance(event, pretty_midi.ControlChange) and event.number != 11:
+            control = isinstance(event, pretty_midi.ControlChange)
+            if control and event.number not in (_EXPRESSION, _LEGATO):
                 if event.time == 0:
                     continue
                 return None
             if any(n.start <= event.time <= n.end for n in selected):
                 event.time += offset
             elif any(n.start + min(0, offset) <= event.time <= n.end + max(0, offset) for n in selected):
-                return None
+                if not control or event.number != _EXPRESSION:
+                    return None
+                crossed.append(event)
+        if crossed:
+            # Expression in a rest only shapes a release. Drop what the phrase now
+            # covers, and start each note at the level it had before.
+            held = [c for c in part.control_changes if c.number == _EXPRESSION]
+            result.control_changes = [c for c in result.control_changes if not any(c is e for e in crossed)]
+            for note in selected:
+                prior = max((c for c in held if c.time <= note.start), key=lambda c: c.time, default=None)
+                if prior is not None and prior.time < note.start:
+                    start_at = note.start + offset
+                    result.control_changes.append(pretty_midi.ControlChange(_EXPRESSION, prior.value, start_at))
+            result.control_changes.sort(key=lambda c: c.time)
 
     for index in ordered[left : right + 1]:
         note = result.notes[index]

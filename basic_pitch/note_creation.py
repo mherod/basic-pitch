@@ -575,6 +575,30 @@ def get_pitch_bends(
     return note_events_with_pitch_bends
 
 
+def set_bend_range(part: pretty_midi.Instrument, semitones: int, tick: float) -> None:
+    """Set the pitch wheel range with RPN 0,0, then deselect it. Send one message per MIDI tick.
+
+    PrettyMIDI sorts controllers in one tick by number. That puts the range (6) before the
+    messages that select it (101 and 100), and a synth keeps its range of two semitones. A bent
+    note at the very start waits for the range, so that it cannot begin out of tune.
+
+    Args:
+        part: Track to change, with its notes and bends in place.
+        semitones: Range in each direction.
+        tick: Length of one MIDI tick in seconds, in the file that will be saved.
+    """
+    steps = ((101, 0), (100, 0), (6, semitones), (38, 0), (101, 127), (100, 127))
+    part.control_changes.extend(pretty_midi.ControlChange(cc, value, i * tick) for i, (cc, value) in enumerate(steps))
+    part.control_changes.sort(key=lambda control: control.time)
+    ready = 3 * tick
+    if any(bend.pitch and bend.time < ready for bend in part.pitch_bends):
+        for bend in part.pitch_bends:
+            bend.time = max(bend.time, ready)
+        for note in part.notes:
+            if note.start < ready < note.end:
+                note.start = ready
+
+
 def note_events_to_midi(
     note_events_with_pitch_bends: Sequence[NoteEvent],
     multiple_pitch_bends: bool = False,
@@ -596,7 +620,7 @@ def note_events_to_midi(
         midi_tempo : Initial tempo in BPM for the MIDI file.
         instrument_program : General MIDI program number (default 4, Electric Piano 1).
         instrument_name : Track name assigned to the MIDI instrument.
-        pitch_bend_range_semitones : Pitch wheel range in semitones (default 2). When != 2,
+        pitch_bend_range_semitones : Pitch wheel range in semitones, from 1 to 24 (default 2). When != 2,
             writes standard MIDI RPN 0,0 Pitch Bend Sensitivity control changes.
         reset_pitch_bends : If True, emit a zero pitch-bend reset at the end of each bent note
             so subsequent unbent notes are not shifted out of tune.
@@ -610,15 +634,19 @@ def note_events_to_midi(
     if not multiple_pitch_bends:
         events = drop_overlapping_pitch_bends(events)
 
-    pb_scale = N_PITCH_BEND_TICKS / float(pitch_bend_range_semitones)
+    bend_range = int(np.clip(pitch_bend_range_semitones, 1, 24))
+    pb_scale = N_PITCH_BEND_TICKS / float(bend_range)
     instruments: DefaultDict[int, pretty_midi.Instrument] = defaultdict(
         lambda: pretty_midi.Instrument(program=instrument_program, name=instrument_name)
     )
+    # The bends of each instrument, with their MIDI tick and the start of their note.
+    wheels: DefaultDict[int, List[Tuple[int, float, pretty_midi.PitchBend]]] = defaultdict(list)
     if not events:
         instruments[0]
 
     for start_time, end_time, note_number, amplitude, pitch_bend in events:
-        instrument = instruments[note_number] if multiple_pitch_bends else instruments[0]
+        channel = note_number if multiple_pitch_bends else 0
+        instrument = instruments[channel]
         velocity = int(np.clip(np.round(MIDI_VELOCITY_SCALE * amplitude), 1, MIDI_VELOCITY_SCALE))
         note = pretty_midi.Note(
             velocity=velocity,
@@ -635,25 +663,20 @@ def note_events_to_midi(
         ).astype(int)
         pitch_bend_midi_ticks[pitch_bend_midi_ticks > N_PITCH_BEND_TICKS - 1] = N_PITCH_BEND_TICKS - 1
         pitch_bend_midi_ticks[pitch_bend_midi_ticks < -N_PITCH_BEND_TICKS] = -N_PITCH_BEND_TICKS
-        for pb_time, pb_midi in zip(pitch_bend_times, pitch_bend_midi_ticks):
-            instrument.pitch_bends.append(pretty_midi.PitchBend(int(pb_midi), float(pb_time)))
+        bends = [
+            pretty_midi.PitchBend(int(value), float(at)) for at, value in zip(pitch_bend_times, pitch_bend_midi_ticks)
+        ]
         if reset_pitch_bends:
-            instrument.pitch_bends.append(pretty_midi.PitchBend(0, float(end_time)))
+            bends.append(pretty_midi.PitchBend(0, float(end_time)))
+        wheels[channel] += [(mid.time_to_tick(bend.time), start_time, bend) for bend in bends]
 
-    if pitch_bend_range_semitones != 2:
-        for instrument in instruments.values():
-            if instrument.pitch_bends:
-                # Standard MIDI RPN 0,0: Pitch Bend Sensitivity
-                instrument.control_changes.extend(
-                    [
-                        pretty_midi.ControlChange(101, 0, 0.0),
-                        pretty_midi.ControlChange(100, 0, 0.0),
-                        pretty_midi.ControlChange(6, int(np.clip(pitch_bend_range_semitones, 1, 24)), 0.0),
-                        pretty_midi.ControlChange(38, 0, 0.0),
-                        pretty_midi.ControlChange(101, 127, 0.0),
-                        pretty_midi.ControlChange(100, 127, 0.0),
-                    ]
-                )
+    for channel, wheel in wheels.items():
+        # PrettyMIDI sorts bends in one tick by value, so the end of a sharp note could replace its
+        # own reset or the next note's first bend. Keep only the last one of each tick.
+        wheel.sort(key=lambda item: item[:2])
+        instruments[channel].pitch_bends = list({tick: bend for tick, _, bend in wheel}.values())
+        if bend_range != 2:
+            set_bend_range(instruments[channel], bend_range, mid.tick_to_time(1))
 
     mid.instruments.extend(instruments.values())
 

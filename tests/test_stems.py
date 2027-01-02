@@ -20,7 +20,9 @@ import tempfile
 
 import numpy as np
 import pretty_midi
+import pytest
 from scipy.io import wavfile
+import soundfile as sf
 
 from basic_pitch import ICASSP_2022_MODEL_PATH
 from basic_pitch.drums import (
@@ -125,6 +127,19 @@ def test_merge_stem_instruments_ordering_and_non_empty() -> None:
     )
     assert [inst.name for inst in merged.instruments] == ["Vocals", "Drums"]
     assert merged.instruments[1].is_drum is True
+
+
+def test_saved_stems_can_be_wav_or_flac(tmp_path: pathlib.Path) -> None:
+    tone = 0.5 * np.sin(np.arange(4410) / 10)
+    sf.write(str(tmp_path / "bass.wav"), tone, 44100)
+    sf.write(str(tmp_path / "Guitar.flac"), np.stack([tone, tone], axis=1), 44100)
+    (tmp_path / "notes.txt").write_text("not a stem")
+    stems, rate = load_stems_from_dir(tmp_path, 44100)
+    assert rate == 44100 and set(stems) == {"bass", "guitar"}
+    assert np.allclose(stems["guitar"], stems["bass"], atol=1e-3)
+    sf.write(str(tmp_path / "bass.flac"), tone, 44100)
+    with pytest.raises(ValueError, match="Two files hold the bass stem"):
+        load_stems_from_dir(tmp_path)
 
 
 def test_predict_multitrack_from_preseparated_stems_dir() -> None:
