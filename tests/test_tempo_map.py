@@ -14,6 +14,7 @@ from basic_pitch.performance_file import write_midi
 from basic_pitch.stems import predict_multitrack
 from basic_pitch.tempo_map import (
     Section,
+    _join,
     beats_at,
     find_repeats,
     follow_tempo,
@@ -75,6 +76,14 @@ def test_a_lasting_change_gets_its_own_tempo_and_keeps_the_beat() -> None:
     heard = np.array([b for b in beats if not sections[1].start - 2 < b < sections[-1].start])
     offset = np.mod(beats_at(sections, heard) + 0.5, 1) - 0.5
     assert np.max(np.abs(offset - np.median(offset))) < 0.06
+
+
+def test_aligned_tempo_change_starts_on_the_shared_beat() -> None:
+    times = np.concatenate((np.arange(0, 60, 0.5), np.arange(60, 120, 0.625)))
+    first = Section(0, 0, 120)
+    joined = _join(times, np.ones_like(times), first, 96, 60)
+    assert joined == [Section(120, 60, 96)]
+    assert beats_at([first, *joined], times) == pytest.approx(np.arange(len(times)))
 
 
 def test_noise_and_free_time_keep_the_estimate() -> None:

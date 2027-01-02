@@ -131,8 +131,10 @@ def _join(times: np.ndarray, strength: np.ndarray, first: Section, bpm: float, n
     target = leave + _BRIDGE * 60 / bpm
     enter = (np.round(target * bpm / 60 - shift) + shift) * 60 / bpm
     bridge = Section(first.beat + beats, leave, _BRIDGE * 60 / (enter - leave))
-    second = Section(bridge.beat + _BRIDGE, enter, bpm)
-    return [second] if abs(bridge.bpm / bpm - 1) < 0.002 and beats % 1 == 0 and shift == 0 else [bridge, second]
+    if abs(bridge.bpm / bpm - 1) < 0.002 and beats % 1 == 0 and shift == 0:
+        # The bar in between plays at the new tempo as well, so the change comes before it.
+        return [Section(bridge.beat, leave, bpm)]
+    return [bridge, Section(bridge.beat + _BRIDGE, enter, bpm)]
 
 
 def beats_at(sections: Sequence[Section], times: np.ndarray) -> np.ndarray:
