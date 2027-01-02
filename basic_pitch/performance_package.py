@@ -231,8 +231,8 @@ def _save_source_sounds(
         if audition:
             options.append({"stem": stem, "sound": parts[stem]["sound"], "file": f"sounds/{audition}", "note": note})
         labels[stem] = "Sampled"
-        if stem == "vocals" and item.sung:
-            labels[stem] = "Source voice"
+        if stem == "vocals" and "slices" in parts[stem]:
+            labels[stem] = "Vocal slices"
         elif stem == "drums" and "track" in parts[stem]:
             labels[stem] = "Source hits"
     played = {track.name for track in midi.instruments if track.notes}

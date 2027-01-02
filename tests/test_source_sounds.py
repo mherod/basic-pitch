@@ -169,7 +169,8 @@ def test_local_sounds_come_from_midi_and_fall_back_to_general_midi(tmp_path: Pat
     font = tmp_path / "source-sounds.sf2"
     result, report = sounds.build_source_sounds(midi, references, font)
     assert result is not None and font.exists()
-    assert "Synthetic" in report["vocals"]["sound"] and "sampled" in report["drums"]["sound"]
+    assert "Recorded" in report["vocals"]["sound"] and "sampled" in report["drums"]["sound"]
+    assert report["vocals"]["slices"]["samples"] == len(part.notes)
     voice, kit = result.instruments
     assert [n.pitch for n in voice.notes] == [n.pitch for n in part.notes]
     assert kit.is_drum and [(n.pitch, n.start) for n in kit.notes] == [(n.pitch, n.start) for n in drums.notes]

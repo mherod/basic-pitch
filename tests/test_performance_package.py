@@ -342,7 +342,19 @@ def test_recorded_audio_and_its_sounds_stay_out_of_the_archive(tmp_path: Path) -
     page = (target / "index.html").read_text()
     assert "stems/vocals-source.mp3" in page and "sounds/mix-enhanced.mp3" in page
     assert "bank-free/synth.mp3" in page and "mixer/index.html#" in page
-    assert "synth" in {mix["key"] for mix in json.loads((target / "mixer" / "mixer.json").read_text())["presets"]}
+    mixer = json.loads((target / "mixer" / "mixer.json").read_text())
+    mixes = {mix["key"]: mix for mix in mixer["presets"]}
+    assert "synth" in mixes
+    assert mixes["sampled"]["name"] == "Vocal slices + MIDI band"
+    assert mixes["sounds"]["parts"]["vocals"] == "sampled"
+    row = next(row for row in mixer["rows"] if row["key"] == "vocals")
+    assert row["sources"]["sampled"]["label"] == "Vocal slices"
+    assert (target / "mixer" / "tracks" / "vocals-sampled.js").is_file()
+    report = json.loads((target / "sounds" / "report.json").read_text())
+    sampler = pretty_midi.PrettyMIDI(str(target / "sounds" / "source-sounds.mid"))
+    singer = next(t for t in sampler.instruments if t.name == "Vocals")
+    assert len(singer.notes) == report["vocals"]["slices"]["samples"] == len(vocals.notes)
+    assert not singer.pitch_bends
     assert 'href="mixer/index.html#original">Original vocals + MIDI band</a>' in page
     probes = json.loads((target / "probes.json").read_text())
     outcomes = {probe["probe"]: probe["outcome"] for probe in probes["probes"]}

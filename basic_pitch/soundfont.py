@@ -38,6 +38,15 @@ class Preset:
     zones: Sequence[Zone]
 
 
+def remaining_generators(presets: Sequence[Preset]) -> int:
+    """Count free slots in the bank's instrument generator table.
+
+    The last instrument bag holds a 16-bit end index. Every zone needs key range,
+    velocity range, loop mode and sample ID in addition to its custom generators.
+    """
+    return 65535 - sum(4 + len(zone.generators) for preset in presets for zone in preset.zones)
+
+
 def _chunk(name: bytes, data: bytes) -> bytes:
     if len(data) % 2:
         data += b"\0"
@@ -83,6 +92,8 @@ def place_layers(counts: Mapping[int, int]) -> Dict[int, List[Tuple[int, Tuple[i
 
 def write_soundfont(path: Path, title: str, presets: Sequence[Preset]) -> None:
     """Keep each zone's own level and tuning. Presets are sorted by bank and program, as players expect."""
+    if remaining_generators(presets) < 0:
+        raise ValueError("Too many instrument generators for one SoundFont")
     pack = struct.pack
     presets = sorted(presets, key=lambda preset: (preset.bank, preset.program))
     samples = bytearray()

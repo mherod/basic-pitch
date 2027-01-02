@@ -35,11 +35,11 @@ from basic_pitch.performance_voice import (
     voice_spectra,
 )
 from basic_pitch.pulse_kit import NoPulse, beat_clock, build_pulse_kit, find_pulse_kit, measure_delay
-from basic_pitch.soundfont import Preset, write_soundfont
+from basic_pitch.soundfont import Preset, remaining_generators, write_soundfont
 from basic_pitch.source_instruments import InstrumentSamples, sample_instrument
 from basic_pitch.source_kit import build_kit, lift_part
-from basic_pitch.source_voice import build_voice
 from basic_pitch.stem_identity import BOWED, STRINGS
+from basic_pitch.vocal_slices import sample_voice
 
 _VOLUME = 7
 _LEGATO = 68
@@ -543,6 +543,8 @@ def _layer_hits(
     trial_font = font.with_name(f"{font.stem}-layers.sf2")
     # This version removes the extra kick ring but must keep every other sampled instrument.
     retained = [p for p in instruments if p.bank != 128 and p.name != "Kick tails"]
+    if remaining_generators([*retained, preset]) < 0:
+        return midi, {"accepted": False, "reason": "The extra drum layers would exceed the SoundFont limit"}
     write_soundfont(trial_font, "Basic Pitch source sounds", [*retained, preset])
     try:
         heard = KitCheck(item, midi, check.recording(), [font])
@@ -719,7 +721,7 @@ def build_source_sounds(
 ) -> Tuple[Optional[Midi], Dict[str, Any]]:
     """Write a local instrument file whose sounds follow this recording, and return MIDI that plays it.
 
-    The voice models vowels. The kit samples individual hits. Every other instrument plays
+    The voice plays recorded slices. The kit samples individual hits. Every other instrument plays
     short notes from its stem. The optional recording reader supplies full-quality stereo,
     one stem at a time. Drums is the mono drum stem at 32 kHz. With a full mix check, fit
     the instrument levels and try a kit with more layers.
@@ -729,23 +731,6 @@ def build_source_sounds(
     report: Dict[str, Any] = {}
     replaced: List[Tuple[str, Track]] = []
     singer, drummer = _voice_track(by_stem.get("vocals"), midi), _drum_track(by_stem.get("drums"), midi)
-    if singer:
-        item = by_stem["vocals"]
-        # A preset replaces its program on every channel, so it needs one that nothing else uses.
-        used = {t.program for t in midi.instruments if t is not singer and not t.is_drum}
-        program = next((p for p in (singer.program, *VOICES) if p not in used), None)
-        report["vocals"] = {"track": singer.name}
-        try:
-            if item.sung is None:
-                raise ValueError("Nothing could confirm that this stem holds singing")
-            if program is None:
-                raise ValueError("Every voice program is in use")
-            voice, preset = build_voice(singer, item.samples, item.rate, program)
-            presets.append(preset)
-            replaced.append(("vocals", voice))
-            report["vocals"].update(sound="Synthetic voice shaped by the singer's vowels", program=int(program))
-        except ValueError as error:
-            report["vocals"]["skipped"] = str(error)
     if drummer:
         item = by_stem["drums"]
         if drums is None:
@@ -762,6 +747,24 @@ def build_source_sounds(
     if vocal is not None and vocal.sung is False:
         report["vocals"] = {"skipped": "No clear singing in the vocal stem"}
     result = _sample_parts(midi, references, singer, presets, report, recording, check is not None)
+    if singer and vocal is not None:
+        # Build the largest preset last, when the other instruments' sizes and programs are known.
+        used = {t.program for t in result.instruments if t is not singer and not t.is_drum}
+        program = next((p for p in (singer.program, *VOICES, *range(128)) if p not in used), None)
+        entry = report.setdefault("vocals", {"track": singer.name})
+        try:
+            if vocal.sung is None:
+                raise ValueError("Nothing could confirm that this stem holds singing")
+            if program is None:
+                raise ValueError("No free program for the singer")
+            samples, rate = recording(vocal) if recording else (vocal.samples, vocal.rate)
+            voice, preset, slices = sample_voice(midi, singer, samples, rate, program, presets)
+            del samples
+            presets.append(preset)
+            replaced.insert(0, ("vocals", voice))
+            entry.update(track=singer.name, sound="Recorded vocal slices", program=int(program), slices=slices)
+        except ValueError as error:
+            entry["voice_skipped" if "sound" in entry else "skipped"] = str(error)
     if not presets:
         return None, report
     write_soundfont(font, "Basic Pitch source sounds", presets)

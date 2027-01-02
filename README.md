@@ -313,10 +313,11 @@ recording** requests this automatically for new workshops.
   sound with a more pronounced attack. It checks pitch, timing, coverage and
   tone against the recording. Tracks that share a stem get separate sounds
   and keep their balance as a group.
-
-- The voice is synthetic. Its vowels follow the measured tone of the singer, and
-  filtered noise adds breath and consonants. It contains no recorded audio and
-  cannot sing words.
+- **Vocal slices** use the separated singing in stereo when available.
+  Each MIDI attack starts its own slice, so repeated pitches can sing
+  different words. The sampler looks for quiet joins, keeps the consonants
+  around a phrase and crossfades neighbouring slices. It preserves the
+  singer's recorded pitch bends and expression.
 - The drum kit holds a few short hits sampled from the drum stem. MIDI triggers
   every hit. The stem itself never plays underneath. If the samples speak a few
   milliseconds early or late, `source-sounds.mid` moves its hits to match.
@@ -326,12 +327,19 @@ recording** requests this automatically for new workshops.
 In the mixer, choose **MIDI with sounds from the recording** for the whole
 arrangement, or pick a source on each row. In a MIDI player, load
 `sounds/source-sounds.sf2` and open `sounds/source-sounds.mid`. Each note
-triggers its sample. Nearby keys share a sample if a pitch has no clear take.
+triggers its sample. Other instruments can share samples across nearby keys.
 A track with no usable recording keeps its General MIDI sound.
 
+For vocals, the sampler uses the key and velocity together to pick a specific
+slice. A frequently repeated pitch can use extra keys without transposing
+the audio. Moving a trigger moves that sound in time. Deleting it silences
+that slice. Use `performance.mid` to edit the actual pitches and dynamics.
+
 `sounds/report.json` lists the sampled keys, how often a neighbouring key
-was used, the comparisons and the final MIDI programs. Keep the bank and
-local previews private unless you have permission to share the recording.
+was used, the comparisons and the final MIDI programs. When the fork finds
+singing, `vocals.slices.events` maps the original notes to sampler keys,
+velocities and tick positions. The bank can contain recognisable words.
+Keep it and the local previews private unless you have permission to share them.
 The portable ZIP and the main performance remain independent of the bank.
 
 #### Get closer without any samples
@@ -626,7 +634,7 @@ All upstream flags remain unchanged. This fork adds:
 | `--no-drums` | flag | `False` | Omit the GM Channel 10 drum track in multi-track mode. |
 | `--no-corrections` | flag | off | Skip every measured edit to notes and drum hits. Requires `--performance-package`. |
 | `--no-sound-matching` | flag | off | Keep the arranged voice and drum kit. Requires `--performance-package`. |
-| `--source-sounds` | flag | off | Build a local bank for every available instrument, including the synthetic voice and sampled drums. Requires `--performance-package`. |
+| `--source-sounds` | flag | off | Build a local bank for every available instrument, including recorded vocal slices and sampled drums. Requires `--performance-package`. |
 | `--bank-free` | flag | off | Also fit drums and bass to stock sounds, and write a synth version that needs no samples. Requires `--performance-package`. |
 | `--render-style` | `default`, `rock` | `default` | Also try electric guitars and a picked bass for the same notes. Requires `--performance-package`. |
 | `--detect-sound` | `airhorn`, `telephone`, `whinny` (repeatable) | none | Give each detected sound its own MIDI track. |
