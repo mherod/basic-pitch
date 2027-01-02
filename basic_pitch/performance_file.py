@@ -38,11 +38,17 @@ def _release(track: pretty_midi.Instrument) -> pretty_midi.Instrument:
     return result
 
 
+def release_keys(midi: pretty_midi.PrettyMIDI) -> pretty_midi.PrettyMIDI:
+    """Return a shallow copy with the notes that a file can hold. A track without doubled keys stays the same object."""
+    result = copy(midi)
+    result.instruments = [track if track.is_drum else _release(track) for track in midi.instruments]
+    return result
+
+
 def order_tracks(midi: pretty_midi.PrettyMIDI) -> pretty_midi.PrettyMIDI:
     """Return a shallow copy without empty tracks or doubled keys, and with the drums at the end."""
-    result = copy(midi)
-    tracks = [track if track.is_drum else _release(track) for track in midi.instruments if track.notes]
-    result.instruments = sorted(tracks, key=lambda t: bool(t.is_drum))
+    result = release_keys(midi)
+    result.instruments = sorted((t for t in result.instruments if t.notes), key=lambda t: bool(t.is_drum))
     return result
 
 

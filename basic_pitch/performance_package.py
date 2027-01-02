@@ -16,7 +16,7 @@ from basic_pitch.performance import performance_events
 from basic_pitch.performance_comparison import render_comparison, transcode_source
 from basic_pitch.performance_corrections import correct_performance
 from basic_pitch.performance_evaluation import _decode, _select, evaluate_audio
-from basic_pitch.performance_file import write_midi
+from basic_pitch.performance_file import release_keys, write_midi
 from basic_pitch.performance_hits import RATE
 from basic_pitch.performance_mixer import RATE as MIXER_RATE
 from basic_pitch.performance_mixer import (
@@ -297,7 +297,17 @@ def save_package(
             after, references, choices["edits"] = try_edits(after, references, check, style)
             edited = [edit for edit in choices["edits"] if edit["accepted"]]
             parts = _replay(parts, after, [n for edit in edited for n in edit.get("tracks", [edit["track"]])])
-        if any(choices.values()):
+        # The MIDI writer releases a held key when it is struck again. Use the same
+        # notes for the review, mixer, and CSV without changing the caller's tracks.
+        before = release_keys(before)
+        played = release_keys(after)
+        released = {new.name for old, new in zip(after.instruments, played.instruments) if old is not new}
+        after = played
+        # A display name alone must never create a new file in parts/.
+        released.intersection_update(part.instrument.name for part in parts.values())
+        if released:
+            parts = _replay(parts, after, released)
+        if released or any(choices.values()):
             riffs = riff_report(parts, after)
         # A louder arrangement must not make the unchanged bass and drums quieter in B than in A.
         render_performances(
@@ -327,6 +337,7 @@ def save_package(
         changed = {attempt["part"] for attempt in attempts if attempt["accepted"]}
         if changed:
             # The staged audio already plays the kept edits. Bring the measurements and parts into line.
+            after = release_keys(after)
             evaluation, evidence = _evaluate(source, stage, references, before, after)
             parts = _replay(parts, after, changed)
             riffs = riff_report(parts, after)

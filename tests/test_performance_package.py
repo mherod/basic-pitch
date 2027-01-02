@@ -148,6 +148,31 @@ def test_package_from_one_separation(tmp_path: Path, pipeline: Mock, monkeypatch
     assert not list(tmp_path.glob(".basic-pitch-*"))
 
 
+def test_repeated_keys_match_in_the_score_and_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "keys.mp3"
+    source.write_bytes(b"local recording")
+    part = line("Piano", [(60, 0.5, 1.2), (60, 1.0, 1.3), (60, 1.0, 1.6)], 0)
+    score = song(part)
+    parts = {"piano": StemTranscriptionResult("piano", part, [])}
+    tools = "basic_pitch.performance_package."
+    render = Mock(side_effect=lambda versions, rate: [mp3.write_bytes(b"render") for _, _, mp3 in versions])
+    monkeypatch.setattr(tools + "render_performances", render)
+    monkeypatch.setattr(tools + "render_comparison", lambda a, b, out, *cues: out.write_bytes(b"pairs"))
+    monkeypatch.setattr(tools + "evaluate_audio", lambda *args: {"before": {}, "after": {}, "issues": []})
+    save_package(source, tmp_path, score, score, parts, riff_report(parts, score), 44100, False, False)
+    folder = tmp_path / "keys_basic_pitch"
+    with (folder / "performance.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == json.loads((folder / "review.json").read_text())["notes"] == 2
+    assert [float(row["end_time_s"]) for row in rows] == [1.0, 1.6]
+    for filename in ("before.mid", "performance.mid", "parts/piano.mid"):
+        (saved,) = pretty_midi.PrettyMIDI(str(folder / filename)).instruments
+        assert [note.end for note in saved.notes] == pytest.approx([1.0, 1.6], abs=0.002)
+    for version, _, _ in render.call_args.args[0]:
+        assert [note.end for note in version.instruments[0].notes] == [1.0, 1.6]
+    assert [note.end for note in part.notes] == [1.2, 1.3, 1.6]
+
+
 def _verse(delay: float = 0.0) -> pretty_midi.Instrument:
     """Sing one phrase three times, so the riff report has a repeat to locate."""
     part = pretty_midi.Instrument(53, name="Vocals")
