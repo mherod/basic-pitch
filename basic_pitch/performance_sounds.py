@@ -176,6 +176,8 @@ def choose_route(item: stems.StemReference, midi: Midi, check: MixCheck) -> Tupl
                 trial["reason"] = "The glides may be another instrument"
             elif trial["glide_match"] < best - 0.1:
                 trial["reason"] = "Loses the pitch of the glides"
+        # The first route plays already. A gain in the stem does not make up for harm in the mix.
+        trial["reason"] = trial["reason"] or _harm(trials[0]["mix"], trial["mix"]) or ""
     allowed = [trial for trial in trials if not trial["reason"]]
 
     def preference(trial: Dict[str, Any]) -> float:

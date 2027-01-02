@@ -89,6 +89,21 @@ def test_slides_in_the_singers_own_voice_stay_in_one_track() -> None:
     assert sum(trial["chosen"] for trial in trials) == 1 and len(trials) == 3
 
 
+def test_a_better_solo_route_cannot_lower_the_full_mix_pitch() -> None:
+    item, midi, _ = _stem(52)
+
+    class NoLead(Check):
+        def measure(self, midi: pretty_midi.PrettyMIDI, fonts: Any = ()) -> Dict[str, Any]:
+            score = super().measure(midi, fonts)
+            if not any(t.name == "Gliding lead" for t in midi.instruments):
+                score["pitch"] -= 0.02
+            return score
+
+    name, trials = sounds.choose_route(item, midi, NoLead(item.samples))  # type: ignore[arg-type]
+    assert name == "Glides and singing"
+    assert trials[1]["reason"] == "Lower pitch match in the full mix"
+
+
 def test_one_voice_must_still_follow_the_glides() -> None:
     item, midi, check = _stem(52)
     flat = deepcopy(item.routes["Singing alone"]["vocals"])
