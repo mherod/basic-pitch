@@ -223,7 +223,7 @@ def main() -> None:
     parser.add_argument(
         "--source-sounds",
         action="store_true",
-        help="Sample instruments, drum hits and recorded vocal slices from their stems. "
+        help="Sample instruments, recorded vocal slices, drum hits and a stereo Live kit from their stems. "
         "The local MIDI and sound bank stay out of the ZIP. Requires --performance-package.",
     )
     parser.add_argument(

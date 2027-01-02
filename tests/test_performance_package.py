@@ -328,6 +328,8 @@ def test_recorded_audio_and_its_sounds_stay_out_of_the_archive(tmp_path: Path) -
     private |= {f"sounds/{name}" for name in ("source-sounds.sf2", "source-sounds.mid", "report.json")}
     private |= {f"sounds/{name}-enhanced.mp3" for name in ("mix", "vocals", "drums")}
     private |= {f"mixer/{name}" for name in ("index.html", "original-vocals.mp3", "tracks/vocals-original.js")}
+    private |= {f"mixer/Live kit/{name}" for name in ("Drums.mid", "Drums.sf2", "kit.json")}
+    private.add("mixer/tracks/drums-livekit.js")
     private |= {
         f"bank-free/{name}" for name in ("report.json", "synth/drums.mid", "synth/synth_player.py", "synth.mp3")
     }
@@ -347,6 +349,14 @@ def test_recorded_audio_and_its_sounds_stay_out_of_the_archive(tmp_path: Path) -
     assert "synth" in mixes
     assert mixes["sampled"]["name"] == "Vocal slices + MIDI band"
     assert mixes["sounds"]["parts"]["vocals"] == "sampled"
+    metadata = json.loads((target / "mixer" / "Live kit" / "kit.json").read_text())
+    assert mixer["liveKit"] == metadata["events"] >= 3
+    drums_row = next(row for row in mixer["rows"] if row["key"] == "drums")
+    assert drums_row["sources"]["live-kit"]["label"] == "Live kit"
+    assert {"original", "midi", "sampled"} <= drums_row["sources"].keys()
+    assert metadata["source"] == drums_row["sources"]["original"]["id"]
+    assert "drums-livekit" in (target / "mixer" / "index.html").read_text()
+    assert "Live kit" not in shared
     row = next(row for row in mixer["rows"] if row["key"] == "vocals")
     assert row["sources"]["sampled"]["label"] == "Vocal slices"
     assert (target / "mixer" / "tracks" / "vocals-sampled.js").is_file()
@@ -407,6 +417,8 @@ def test_source_sounds_without_a_voice_or_kit_reach_the_workshop(tmp_path: Path)
     mixer = json.loads((target / "mixer" / "mixer.json").read_text())
     mixes = {mix["key"]: mix["parts"] for mix in mixer["presets"]}
     assert mixes["sounds"] == {part: "sampled" for part in parts}
+    assert mixer["liveKit"] == 0
+    assert not (target / "mixer" / "Live kit").exists()
     balance = json.loads((target / "mixer" / "balance.json").read_text())
     sounds = json.loads((target / "sounds" / "report.json").read_text())
     assert sounds["file"]["problems"] == []

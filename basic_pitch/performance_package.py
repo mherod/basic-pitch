@@ -269,6 +269,7 @@ def save_package(
     takes stereo stems from stems_dir. The studies go into the probe report with every edit that
     was tried. Every exported file describes the final performance. With bank_free, a local folder
     holds a General MIDI file with new drums and bass, and a synth version without samples.
+    With source_sounds, the mixer also builds a stereo Live kit from the separated drums.
     """
     target = _destination(source, output)
     if not after.instruments:
@@ -403,7 +404,15 @@ def save_package(
             others = {**list_editions(folder, found, list_parts(after, references)), **others}
         if references:
             print("Building a mixer with the original stems...")
-            mixer = save_mixer(stage / "mixer", source.stem, after, references, stems_dir, others)
+            mixer = save_mixer(
+                stage / "mixer",
+                source.stem,
+                after,
+                references,
+                stems_dir,
+                others,
+                live_kit=stage / "performance.mid" if source_sounds else None,
+            )
             mixes = mixer["presets"]
         write_review_page(
             stage / "index.html",

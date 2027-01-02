@@ -19,6 +19,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -27,7 +28,7 @@ from pretty_midi import PrettyMIDI as Midi
 
 from basic_pitch.performance_passages import find_cues, measure_levels
 from basic_pitch.performance_picks import plain_guitar, rock_guitars
-from basic_pitch.performance_render import play_tracks
+from basic_pitch.performance_render import check_renderer, play_file, play_tracks
 from basic_pitch.performance_stems import StemReference, measure_loudness, resample
 from basic_pitch.tempo_map import song_bpm
 
@@ -246,6 +247,48 @@ def _envelope(wave: np.ndarray, points: int = 630) -> List[int]:
     return [int(value) for value in np.round(100 * (power / max(float(power.max()), 1e-10)) ** 0.32)]
 
 
+def _add_live_kit(folder: Path, score: Path, page: Dict[str, Any], balance: Dict[str, Any]) -> None:
+    """Add an independent local drum choice. The ordinary performance and presets stay intact."""
+    import soundfile as sf
+
+    from basic_pitch.performance_live_kit import build_live_kit
+
+    drums = next((row for row in page["rows"] if row["key"] == "drums"), None)
+    if not drums or "original" not in drums["sources"] or "live-kit" in drums["sources"]:
+        return
+    print("Sampling stereo percussion at the recorded attacks...")
+    kit = build_live_kit(folder, score, page)
+    if not kit:
+        print("Skipped Live kit. No usable kit for this recording.")
+        return
+    page["liveKit"] = kit["events"]
+    root = folder / "Live kit"
+    print(f"Saved Live kit with {kit['events']} stereo slices in mixer/Live kit")
+    # Play the actual exported files. In a browser the audio stands in for the
+    # sampler, which the native player can run directly from the same files.
+    with TemporaryDirectory(dir=folder) as scratch:
+        preview = Path(scratch) / "preview.wav"
+        play_file(root / "Drums.mid", preview, RATE, [check_renderer(False), root / "Drums.sf2"])
+        data, rate = sf.read(str(preview), dtype="float32", always_2d=True)
+    if rate != RATE or data.shape[1] != 2 or not np.isfinite(data).all():
+        raise ValueError("Invalid stereo Live kit render")
+    wave = fit_length(data, page["frames"])
+    loud = measure_loudness(wave)
+    if loud <= -69:
+        raise ValueError("Silent Live kit render")
+    adjustment = kit["originalLUFS"] - loud
+    if abs(adjustment) > 24:
+        raise ValueError("Live kit render level too far from the drum stem")
+    wave *= 10 ** (adjustment / 20)
+    packed = pack_track(folder / "tracks", "drums-livekit", wave)
+    drums["sources"]["live-kit"] = {**packed, "label": "Live kit"}
+    balance["drums"]["live-kit"] = {
+        "tracks": ["Drums - Live kit"],
+        "input_lufs": round(loud, 1),
+        "lufs": kit["originalLUFS"],
+    }
+
+
 def build_mixer(
     folder: Path,
     title: str,
@@ -257,6 +300,7 @@ def build_mixer(
     sung: bool = True,
     note: str = "",
     library: str = "",
+    live_kit: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Write the mixer page, its sources and a few finished mixes. Return what the page offers.
 
@@ -349,6 +393,16 @@ def build_mixer(
         "note": note,
         "library": library,
     }
+    # Record an explicit zero on refresh so a prior local bank cannot become
+    # the drum part for a new score that has the same name and duration.
+    page["liveKit"] = 0
+    if live_kit is not None:
+        try:
+            _add_live_kit(folder, live_kit, page, balance)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            # A failed optional kit or playback check must not lose an otherwise usable performance.
+            step = "preview" if page["liveKit"] else "bank"
+            print(f"Skipped Live kit {step}: {error}")
     write_mixer_page(folder / "index.html", page)
     report = {
         "recording_to_midi_db": sums.get("original", {"change_db": 0.0})["change_db"],
@@ -439,6 +493,13 @@ def check_mixer(folder: Path) -> List[str]:
     page = json.loads((folder / "mixer.json").read_text(encoding="utf-8"))
     balance = json.loads((folder / "balance.json").read_text(encoding="utf-8"))
     problems: List[str] = []
+    if page.get("liveKit"):
+        from basic_pitch.performance_live_kit import check_live_kit
+
+        try:
+            check_live_kit(folder, page)
+        except (OSError, ValueError, EOFError, LookupError) as error:
+            problems.append(f"Live kit: {str(error) or 'invalid MIDI'}")
     for source in (source for row in page["rows"] for source in row["sources"].values()):
         file = folder / "tracks" / f"{source['id']}.js"
         if not file.is_file() or file.stat().st_size < source["bytes"] * 4 // 3:

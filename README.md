@@ -323,6 +323,25 @@ recording** requests this automatically for new workshops.
   milliseconds early or late, `source-sounds.mid` moves its hits to match.
   If the song has a programmed kick, a second kit with more layers is tried, and
   kept only if it is closer alone and in the full mix at the same loudness.
+- **Live kit** adds a separate stereo drum choice automatically for recordings with
+  a usable drum stem. It detects attacks in four frequency bands and keeps quick
+  rolls, simultaneous hits and natural decay together. Each MIDI note triggers a
+  slice. The note times follow the recording and the score carries the performance
+  tempo map. The regular drum score stays available for editing individual hits.
+
+To hear it, run `basic-pitch --performance-package --source-sounds out song.wav`
+and choose **Live kit** on the Drums row of the local mixer. The browser plays
+a render of the exported MIDI and SoundFont. Pitch Producer can play the pair
+directly. In a sequencer, load `mixer/Live kit/Drums.sf2` and open
+`mixer/Live kit/Drums.mid`. Keep the pitch and velocity of each trigger
+intact. Together they select a slice on MIDI channel 10, percussion bank 128,
+program 25 (zero-based). The local `kit.json` records the number of slices,
+alignment and levels. None of these files go into the portable ZIP.
+
+The extra kit needs space for its bank and preview. The writer accepts
+recordings from one second to ten minutes and up to 4,681 stereo slices per
+bank. If the stem is silent or the kit cannot be built, the remaining sounds
+are still available.
 
 In the mixer, choose **MIDI with sounds from the recording** for the whole
 arrangement, or pick a source on each row. In a MIDI player, load
@@ -634,7 +653,7 @@ All upstream flags remain unchanged. This fork adds:
 | `--no-drums` | flag | `False` | Omit the GM Channel 10 drum track in multi-track mode. |
 | `--no-corrections` | flag | off | Skip every measured edit to notes and drum hits. Requires `--performance-package`. |
 | `--no-sound-matching` | flag | off | Keep the arranged voice and drum kit. Requires `--performance-package`. |
-| `--source-sounds` | flag | off | Build a local bank for every available instrument, including recorded vocal slices and sampled drums. Requires `--performance-package`. |
+| `--source-sounds` | flag | off | Build a local bank for every available instrument, including recorded vocal slices, sampled drums and the stereo Live kit. Requires `--performance-package`. |
 | `--bank-free` | flag | off | Also fit drums and bass to stock sounds, and write a synth version that needs no samples. Requires `--performance-package`. |
 | `--render-style` | `default`, `rock` | `default` | Also try electric guitars and a picked bass for the same notes. Requires `--performance-package`. |
 | `--detect-sound` | `airhorn`, `telephone`, `whinny` (repeatable) | none | Give each detected sound its own MIDI track. |
